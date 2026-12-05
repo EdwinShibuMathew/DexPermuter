@@ -48,6 +48,8 @@ export function createTeamStorage({
       return;
     }
     const id = key === null ? null : key.slice(TEAM_PREFIX.length);
+    if (id === null) latest.clear();
+    else if (event.newValue === null) latest.delete(id);
     for (const listener of listeners) listener({ id });
   }
 
@@ -60,6 +62,9 @@ export function createTeamStorage({
       return access(storage => Array.from({ length: storage.length }, (_, index) => storage.key(index))
         .filter(key => key?.startsWith(TEAM_PREFIX))
         .map(key => key.slice(TEAM_PREFIX.length)));
+    },
+    assertRevision(id, { expectedRevision }) {
+      access(storage => check(storage, id, TEAM_PREFIX + id, expectedRevision));
     },
     write(id, raw, { expectedRevision } = {}) {
       const key = TEAM_PREFIX + id;

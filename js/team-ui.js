@@ -254,12 +254,16 @@ export function createTeamWorkspace({ root, onSelectionChange, inspectMember, re
     nameInput.select();
   }
 
-  function remove(record) {
-    if (!window.confirm(`Delete “${record.name}” and discard any unsaved edits to it? This cannot be undone without a backup.`)) return;
+  async function remove(record) {
     try {
-      const revision = active?.id === record.id ? baseline : repository.load(record.id).revision;
-      repository.remove(record.id, { expectedRevision: revision });
-      if (active?.id === record.id) {
+      const { id } = record;
+      const { record: saved, revision } = active?.id === id ? { record, revision: baseline } : repository.load(id);
+      if (!saved) throw new Error('The saved team no longer exists.');
+      if (!window.confirm(`Delete “${saved.name}” and discard any unsaved edits to it? This cannot be undone without a backup.`)) return;
+      // Let the browser process storage updates queued while the dialog was open.
+      await new Promise(resolve => setTimeout(resolve, 0));
+      repository.remove(id, { expectedRevision: revision });
+      if (active?.id === id) {
         clearTimeout(noteTimer);
         resetRoster();
         active = null; baseline = null; dirty = false; conflicted = false;
@@ -282,7 +286,10 @@ export function createTeamWorkspace({ root, onSelectionChange, inspectMember, re
       document.body.append(link); link.click(); link.remove();
       setTimeout(() => URL.revokeObjectURL(url), 1000);
       find('#backup-status').textContent = 'Backup downloaded. Keep this file to restore your teams in another browser.';
-    } catch (error) { showError(error.message); }
+    } catch (error) {
+      find('#backup-status').textContent = '';
+      showError(error.message);
+    }
   }
 
   find('#new-team').addEventListener('click', () => {
@@ -345,10 +352,13 @@ export function createTeamWorkspace({ root, onSelectionChange, inspectMember, re
     renderLibrary();
     if (!active || (id !== null && id !== active.id)) return;
     try {
-      const snapshot = repository.load(active.id);
-      if (baseline === null ? snapshot.record === null : snapshot.revision === baseline) return;
+      if (baseline !== null) {
+        repository.assertRevision(active.id, { expectedRevision: baseline });
+        return;
+      }
+      if (!repository.load(active.id).record) return;
     } catch (error) {
-      if (error.category !== 'invalid-data') {
+      if (error.category !== 'conflict' && error.category !== 'invalid-data') {
         showError(error.message);
         return;
       }

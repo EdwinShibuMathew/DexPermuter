@@ -99,13 +99,16 @@ export function createTeamRepository({ adapter, now = Date.now, createId = () =>
     validated.updatedAt = new Date(Math.max(now(), Date.parse(validated.createdAt))).toISOString();
     const library = list({ strict: true });
     const records = [...library.teams.filter(item => item.id !== validated.id), validated];
-    if (bytes(backupText(records)) > MAX_BACKUP_BYTES) throw new StorageError('library-full');
+    if (bytes(backupText(records)) > MAX_BACKUP_BYTES) {
+      adapter.assertRevision(validated.id, { expectedRevision });
+      throw new StorageError('library-full');
+    }
     const revision = adapter.write(validated.id, JSON.stringify(validated), { expectedRevision });
     return { record: validated, revision };
   }
 
   function exportBackup(current = null, { onlyCurrent = false, asCopy = false } = {}) {
-    const records = onlyCurrent ? [] : list().teams;
+    const records = onlyCurrent ? [] : list({ strict: true }).teams;
     if (current) {
       const validated = validateTeam(current);
       if (asCopy) validated.id = createId();
@@ -152,5 +155,5 @@ export function createTeamRepository({ adapter, now = Date.now, createId = () =>
     return report;
   }
 
-  return { create, list, load, save, remove: adapter.remove, exportBackup, importBackup, subscribe: adapter.subscribe, close: adapter.close };
+  return { create, list, load, save, assertRevision: adapter.assertRevision, remove: adapter.remove, exportBackup, importBackup, subscribe: adapter.subscribe, close: adapter.close };
 }

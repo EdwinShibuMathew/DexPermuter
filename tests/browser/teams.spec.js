@@ -353,7 +353,11 @@ test('failed saves allow searching but protect team switches and recover on retr
   page.once('dialog', dialog => dialog.dismiss());
   await newTeam(page);
   await expect(page.locator('#member-count')).toHaveText('2 members');
-  await page.evaluate(() => { window.__allowTeamWrites = true; });
+  await page.evaluate(() => {
+    window.dispatchEvent(new StorageEvent('storage', { storageArea: localStorage }));
+    window.__allowTeamWrites = true;
+  });
+  await expect(page.locator('#team-conflict')).toBeHidden();
   await page.getByRole('button', { name: 'Retry save', exact: true }).click();
   expect((await records(page))[0].note).toBe('Keep these edits');
   await expect(page.locator('#team-status')).toHaveText('Saved on this device.');
@@ -381,6 +385,31 @@ test('blocked storage on first save retains an exportable draft and allows retry
   await page.getByRole('button', { name: 'Retry save', exact: true }).click();
   await expect(page.locator('#team-status')).toHaveText('Saved on this device.');
   expect((await records(page))[0].id).toBe(backup.teams[0].id);
+});
+
+test('blocked library reads prevent a full backup but preserve current-team export', async ({ page }) => {
+  await page.goto('./');
+  await newTeam(page, 'Saved team');
+  const original = await downloadBackup(page);
+  await expect(page.locator('#backup-status')).toContainText('Backup downloaded');
+  await page.evaluate(() => {
+    window.__backupUrls = 0;
+    const createObjectURL = URL.createObjectURL.bind(URL);
+    URL.createObjectURL = blob => {
+      window.__backupUrls += 1;
+      return createObjectURL(blob);
+    };
+    Object.defineProperty(window, 'localStorage', {
+      get() { throw new DOMException('Blocked', 'SecurityError'); },
+    });
+  });
+  await page.getByLabel('Team notes', { exact: true }).fill('Pending edit');
+  await page.locator('#export-teams').click();
+  await expect(page.locator('#team-error')).toContainText('access was blocked');
+  await expect(page.locator('#backup-status')).toHaveText('');
+  expect(await page.evaluate(() => window.__backupUrls)).toBe(0);
+  const current = await downloadBackup(page, '#backup-current');
+  expect(current.teams).toEqual([{ ...original.teams[0], note: 'Pending edit' }]);
 });
 
 test('other-tab changes pause autosave and preserve both versions through copy and backup', async ({ page, context }) => {
@@ -430,6 +459,7 @@ for (const externalChange of ['edit', 'deletion']) {
       await openLibrary(other);
       other.once('dialog', dialog => dialog.accept());
       await other.locator('#team-list li').getByRole('button', { name: 'Delete', exact: true }).click();
+      await other.clock.runFor(1);
     }
     await expect(page.locator('#team-conflict')).toBeVisible();
     const remoteRaw = await other.evaluate(({ prefix, id }) => localStorage.getItem(prefix + id), { prefix: TEAM_PREFIX, id: original.id });
@@ -550,8 +580,38 @@ test('new, rename, open and delete keep separate teams and preserve the search',
   expect((await records(page))).toHaveLength(2);
   page.once('dialog', dialog => dialog.accept());
   await first.getByRole('button', { name: 'Delete', exact: true }).click();
-  expect((await records(page)).map(record => record.name)).toEqual(['Second team']);
   await expect(page.getByRole('button', { name: 'New team', exact: true })).toBeFocused();
+  expect((await records(page)).map(record => record.name)).toEqual(['Second team']);
+});
+
+test('deleting an inactive team rejects an edit made while confirmation is open', async ({ page, context }) => {
+  await page.goto('./');
+  await newTeam(page, 'Inactive team');
+  const [inactive] = await records(page);
+  await newTeam(page, 'Active team');
+  const other = await context.newPage();
+  await other.goto('./');
+  await openLibrary(page);
+  const deleteButton = page.locator('#team-list li').filter({ hasText: 'Inactive team' }).getByRole('button', { name: 'Delete' });
+  const latest = { ...inactive, name: 'Latest saved name' };
+  // Change the saved name without refreshing the rendered library row.
+  await page.evaluate(({ prefix, latest }) => localStorage.setItem(prefix + latest.id, JSON.stringify(latest)), { prefix: TEAM_PREFIX, latest });
+  const remote = { ...latest, name: 'Renamed in another tab', note: 'Keep this edit' };
+  await Promise.all([
+    page.waitForEvent('dialog').then(async dialog => {
+      try {
+        expect(dialog.message()).toContain('Latest saved name');
+        await other.evaluate(({ prefix, remote }) => localStorage.setItem(prefix + remote.id, JSON.stringify(remote)), { prefix: TEAM_PREFIX, remote });
+      } finally {
+        await dialog.accept();
+      }
+    }),
+    deleteButton.click(),
+  ]);
+  await expect(page.locator('#team-error')).toContainText('The saved team changed');
+  expect((await records(page)).find(record => record.id === inactive.id)).toEqual(remote);
+  await expect(page.locator('#active-team-name')).toHaveText('Active team');
+  await other.close();
 });
 
 test('restore validates all records, reports partial failures and preserves unreadable data', async ({ page, api }) => {

@@ -140,6 +140,16 @@ test('library capacity failures retain saved data and allow a standalone recover
   assert.throws(() => saveNew(store, draft), { category: 'library-full' });
   assert.deepEqual(values, before);
   assert.deepEqual(JSON.parse(store.exportBackup(draft, { onlyCurrent: true })).teams, [draft]);
+
+  const saved = records[0];
+  const oversized = { ...draft, id: saved.id, note: saved.note };
+  const stale = store.load(saved.id).revision;
+  const remote = JSON.stringify({ ...saved, name: 'Edited in another tab' });
+  values.set(TEAM_PREFIX + saved.id, remote);
+  assert.throws(() => store.save(oversized, { expectedRevision: stale }), { category: 'conflict' });
+  const current = store.load(saved.id).revision;
+  assert.throws(() => store.save(oversized, { expectedRevision: current }), { category: 'library-full' });
+  assert.equal(values.get(TEAM_PREFIX + saved.id), remote);
 });
 
 test('unreadable and future records remain untouched alongside readable records', () => {
@@ -160,7 +170,8 @@ test('blocked storage and quota failures never report a successful write', () =>
   const draft = absent.store.create();
   assert.equal(absent.store.list().unavailable, true);
   assert.throws(() => absent.store.save(draft), { category: 'unavailable' });
-  assert.deepEqual(JSON.parse(absent.store.exportBackup(draft)).teams, [draft]);
+  assert.throws(() => absent.store.exportBackup(draft), { category: 'unavailable' });
+  assert.deepEqual(JSON.parse(absent.store.exportBackup(draft, { onlyCurrent: true })).teams, [draft]);
   const { store, storage } = setup();
   const record = saveNew(store, store.create());
   const revision = store.load(record.id).revision;
@@ -352,6 +363,50 @@ for (const outcome of ['success', 'quota', 'edited', 'deleted', 'hook error', 'b
     assert.equal(recoveries, outcome === 'blocked' ? 0 : 1);
   });
 }
+
+test('full-library backup fails if storage stops responding partway through the scan', () => {
+  const { store, storage } = setup();
+  const first = saveNew(store, store.create('First'));
+  const second = saveNew(store, store.create('Second'));
+  const getItem = storage.getItem;
+  storage.getItem = key => {
+    if (key === TEAM_PREFIX + second.id) throw new DOMException('Blocked', 'SecurityError');
+    return getItem(key);
+  };
+  assert.deepEqual(store.list(), { teams: [first], unreadable: 0, unavailable: true });
+  assert.throws(() => store.exportBackup(), { category: 'access-blocked' });
+  assert.deepEqual(JSON.parse(store.exportBackup(first, { onlyCurrent: true })).teams, [first]);
+});
+
+test('remote deletion and clear evict cached revisions without invalidating held tokens', () => {
+  const target = new EventTarget();
+  const { store, storage } = setup({ eventTarget: target });
+  const first = saveNew(store, store.create());
+  const second = saveNew(store, store.create());
+  const draft = store.create();
+  const firstRevision = store.load(first.id).revision;
+  const secondRevision = store.load(second.id).revision;
+  const absentRevision = store.load(draft.id).revision;
+  const changes = [];
+  store.subscribe(({ id }) => changes.push(id === null ? store.load(second.id).revision : store.load(id).revision));
+  const emit = (key, storageArea = storage) => target.dispatchEvent(
+    Object.assign(new Event('storage'), { key, storageArea, newValue: null }),
+  );
+
+  // The key has the same bytes again by the time the earlier deletion is delivered.
+  emit(TEAM_PREFIX + first.id, {});
+  assert.equal(store.load(first.id).revision, firstRevision);
+  emit(TEAM_PREFIX + first.id);
+  assert.notEqual(changes[0], firstRevision);
+  assert.equal(store.load(second.id).revision, secondRevision);
+  store.assertRevision(first.id, { expectedRevision: firstRevision });
+
+  emit(null);
+  assert.notEqual(changes[1], secondRevision);
+  store.assertRevision(second.id, { expectedRevision: secondRevision });
+  assert.notEqual(store.load(draft.id).revision, absentRevision);
+  assert.equal(store.save(draft, { expectedRevision: absentRevision }).record.id, draft.id);
+});
 
 test('storage subscriptions filter areas and namespaces and detach on unsubscribe or close', () => {
   const target = new EventTarget();

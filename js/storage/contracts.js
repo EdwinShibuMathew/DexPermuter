@@ -70,6 +70,7 @@
  * @property {(id: string) => RawTeamSnapshot} read
  * @property {() => string[]} ids Snapshot only team-owned identifiers.
  * @property {(id: string, raw: string, options: {expectedRevision: RevisionToken}) => RevisionToken} write
+ * @property {(id: string, options: {expectedRevision: RevisionToken}) => void} assertRevision Throws if the stored bytes differ.
  * @property {(id: string, options: {expectedRevision: RevisionToken}) => void} remove
  * @property {(listener: (change: TeamChange) => void) => (() => void)} subscribe
  * @property {() => void} close
@@ -79,6 +80,7 @@
  * @property {() => {teams: TeamRecord[], unreadable: number, unavailable: boolean}} list
  * @property {(name?: string) => TeamRecord} create
  * @property {(record: TeamRecord, options: {expectedRevision: RevisionToken}) => TeamSnapshot} save
+ * @property {(id: string, options: {expectedRevision: RevisionToken}) => void} assertRevision Throws if the stored bytes differ.
  * @property {(id: string, options: {expectedRevision: RevisionToken}) => void} remove
  * @property {(current?: TeamRecord|null, options?: {onlyCurrent?: boolean, asCopy?: boolean}) => string} exportBackup
  * @property {(text: string) => {imported: number, skipped: number, failed: number, errors: string[]}} importBackup
