@@ -1,11 +1,10 @@
 # Storage contracts and baseline
 
-Status: design boundary for #12, parent #11. This PR adds contracts, pure helpers,
-offline fixtures, and measurements only. The application still uses its original
-localStorage cache. Future implementations must satisfy these contracts before
-integration. DexPermuter remains a buildless, browser-only JAMstack application.
+Status: #12 defined the contracts and captured the baseline below. #13 uses the
+team repository and localStorage adapter in production, with the quota recovery
+hook inactive. DexPermuter remains a buildless, browser-only application.
 
-## Current implementation inventory
+## Baseline implementation inventory
 
 Baseline source: `a3b20f6bab6e58c442184d54ef7c24ea41d66bfa` (merged PR #10).
 
@@ -32,11 +31,10 @@ evolution work. Even an `await` of fulfilled promises introduces a regression.
 
 `js/storage/contracts.js` defines the shared JSDoc vocabulary and pure accounting
 and key-ownership helpers. `js/storage/errors.js` classifies sanitized failures.
-Neither module is imported by the production entry point in this PR.
 
 - The team repository owns validation, v1 conversion, ordered v2 records, backup
   formats and the 1 MiB UTF-8 library/export limit. A localStorage adapter owns
-  raw serialization, revisions and native events. UI code sees neither Storage,
+  raw record access, revisions and native events. UI code sees neither Storage,
   IndexedDB, serialized values, nor native events.
 - `TeamRepository.load` returns `{record,revision}` synchronously. Even absence
   has an opaque revision token. Save/remove require `expectedRevision`, compare
@@ -121,7 +119,7 @@ errors supply domain categories; unknown exceptions are never guessed from messa
 text. A diagnostic callback receives only `{operation,backend,category}` with
 allowlisted values. Ignore callback exceptions. Never forward raw error objects,
 messages, stack traces, URLs, team IDs, names, notes, records or backup contents.
-No logging/telemetry/debug UI is enabled by these disconnected contracts.
+These contracts enable no logging, telemetry or debug UI.
 
 ## Migration and synchronous team recovery
 

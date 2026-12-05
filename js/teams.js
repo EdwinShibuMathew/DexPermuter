@@ -1,12 +1,7 @@
 import { permuteDexNumber, validateDexNumber } from './permute.js';
+import { StorageError } from './storage/errors.js';
 
-// Retain the deployed namespace so existing records and other tabs stay visible.
-export const TEAM_PREFIX = 'dexpermuter:challenges:v1:';
 export const MAX_BACKUP_BYTES = 1024 * 1024;
-
-function browserStorage() {
-  try { return globalThis.localStorage; } catch { return null; }
-}
 
 function bytes(text) {
   return new TextEncoder().encode(text).byteLength;
@@ -61,36 +56,37 @@ function backupText(teams) {
   return JSON.stringify({ version: 2, teams }, null, 2);
 }
 
-function conflict() {
-  const error = new Error('This team changed in another tab. Reload it or save your edits as a copy.');
-  error.name = 'ConflictError';
-  return error;
+function decode(id, raw) {
+  try {
+    const record = validateTeam(JSON.parse(raw));
+    if (record.id === id) return record;
+  } catch { /* Treat invalid JSON and records alike. */ }
+  throw new StorageError('invalid-data');
 }
 
-/** Only user records live here; API cache cleanup must never own this namespace. */
-export function createTeamStore({ storage = browserStorage(), now = Date.now, createId = () => globalThis.crypto.randomUUID() } = {}) {
-  function readRaw(id) {
-    if (!storage) throw new Error('Browser storage is unavailable. Download a backup to keep your work.');
-    return storage.getItem(TEAM_PREFIX + id);
+/** @returns {import('./storage/contracts.js').TeamRepository} */
+export function createTeamRepository({ adapter, now = Date.now, createId = () => globalThis.crypto.randomUUID() }) {
+  function load(id) {
+    const { raw, revision } = adapter.read(id);
+    return { record: raw === null ? null : decode(id, raw), revision };
   }
 
-  function list() {
+  function list({ strict = false } = {}) {
     const teams = [];
     let unreadable = 0;
+    let unavailable = false;
     try {
-      if (!storage) throw new Error('Storage unavailable');
-      const keys = Array.from({ length: storage.length }, (_, index) => storage.key(index));
-      for (const key of keys) {
-        if (!key?.startsWith(TEAM_PREFIX)) continue;
-        try {
-          const record = validateTeam(JSON.parse(storage.getItem(key)));
-          if (key !== TEAM_PREFIX + record.id) throw new Error('Identifier mismatch');
-          teams.push(record);
-        } catch { unreadable += 1; }
+      for (const id of adapter.ids()) {
+        const { raw } = adapter.read(id);
+        if (raw === null) continue;
+        try { teams.push(decode(id, raw)); } catch { unreadable += 1; }
       }
-    } catch { return { teams, unreadable, unavailable: true }; }
+    } catch (error) {
+      if (strict) throw error;
+      unavailable = true;
+    }
     teams.sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt) || a.id.localeCompare(b.id));
-    return { teams, unreadable, unavailable: false };
+    return { teams, unreadable, unavailable };
   }
 
   function create(name = 'My team') {
@@ -98,25 +94,14 @@ export function createTeamStore({ storage = browserStorage(), now = Date.now, cr
     return validateTeam({ version: 2, id: createId(), name, members: [], note: '', searchContext: null, createdAt: date, updatedAt: date });
   }
 
-  function save(record, { expectedRaw } = {}) {
+  function save(record, { expectedRevision } = {}) {
     const validated = validateTeam(record);
-    const existing = readRaw(validated.id);
-    if (expectedRaw !== undefined && existing !== expectedRaw) throw conflict();
     validated.updatedAt = new Date(Math.max(now(), Date.parse(validated.createdAt))).toISOString();
-    const library = list();
-    if (library.unavailable) throw new Error('Could not read browser storage. Your edits have not been saved.');
+    const library = list({ strict: true });
     const records = [...library.teams.filter(item => item.id !== validated.id), validated];
-    if (bytes(backupText(records)) > MAX_BACKUP_BYTES) throw new Error('Your team library is full. Download a backup and remove an older team.');
-    try { storage.setItem(TEAM_PREFIX + validated.id, JSON.stringify(validated)); } catch {
-      throw new Error('Could not save on this device. Browser storage may be full or blocked. Retry or download a backup.');
-    }
-    return validated;
-  }
-
-  function remove(id, { expectedRaw } = {}) {
-    const existing = readRaw(id);
-    if (expectedRaw !== undefined && existing !== expectedRaw) throw conflict();
-    storage.removeItem(TEAM_PREFIX + id);
+    if (bytes(backupText(records)) > MAX_BACKUP_BYTES) throw new StorageError('library-full');
+    const revision = adapter.write(validated.id, JSON.stringify(validated), { expectedRevision });
+    return { record: validated, revision };
   }
 
   function exportBackup(current = null, { onlyCurrent = false, asCopy = false } = {}) {
@@ -145,17 +130,19 @@ export function createTeamStore({ storage = browserStorage(), now = Date.now, cr
     const report = { imported: 0, skipped: 0, failed: 0, errors: [] };
     for (const record of records) {
       try {
-        const raw = readRaw(record.id);
+        let { raw, revision } = adapter.read(record.id);
         if (raw !== null) {
           let existing;
-          try { existing = validateTeam(JSON.parse(raw)); } catch { /* Preserve unreadable originals by importing a copy. */ }
-          if (existing?.id === record.id && ['name', 'searchContext', 'note', 'members'].every(key => JSON.stringify(existing[key]) === JSON.stringify(record[key]))) {
+          try { existing = decode(record.id, raw); } catch { /* Preserve unreadable originals by importing a copy. */ }
+          if (existing && ['name', 'searchContext', 'note', 'members'].every(key => JSON.stringify(existing[key]) === JSON.stringify(record[key]))) {
             report.skipped += 1;
             continue;
           }
           record.id = createId();
+          ({ raw, revision } = adapter.read(record.id));
+          if (raw !== null) throw new StorageError('conflict');
         }
-        save(record, { expectedRaw: null });
+        save(record, { expectedRevision: revision });
         report.imported += 1;
       } catch (error) {
         report.failed += 1;
@@ -165,5 +152,5 @@ export function createTeamStore({ storage = browserStorage(), now = Date.now, cr
     return report;
   }
 
-  return { create, list, readRaw, save, remove, exportBackup, importBackup };
+  return { create, list, load, save, remove: adapter.remove, exportBackup, importBackup, subscribe: adapter.subscribe, close: adapter.close };
 }

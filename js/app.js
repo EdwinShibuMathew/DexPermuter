@@ -1,6 +1,8 @@
 import { permuteDexNumber } from './permute.js';
 import { createApiClient, displayName } from './api.js';
 import { createTeamWorkspace } from './team-ui.js';
+import { createTeamRepository } from './teams.js';
+import { createTeamStorage } from './storage/team-storage.js';
 
 const TYPE_COLORS = {
   normal: '#A8A77A', fire: '#EE8130', water: '#6390F0', electric: '#F7D02C',
@@ -32,6 +34,7 @@ let currentSearch = null;
 let teamWorkspace = null;
 teamWorkspace = createTeamWorkspace({
   root: document.querySelector('#team-workspace'),
+  repository: createTeamRepository({ adapter: createTeamStorage() }),
   onSelectionChange: updateMembership,
   inspectMember: loadMemberDetails,
 });

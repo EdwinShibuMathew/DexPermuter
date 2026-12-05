@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { TEAM_PREFIX, MAX_BACKUP_BYTES, createTeamStore, validateTeam } from '../js/teams.js';
+import { MAX_BACKUP_BYTES, createTeamRepository, validateTeam } from '../js/teams.js';
+import { TEAM_PREFIX, createTeamStorage } from '../js/storage/team-storage.js';
 import { createApiClient } from '../js/api.js';
 
 function setup(options = {}) {
@@ -14,21 +15,28 @@ function setup(options = {}) {
   };
   let sequence = 0;
   let time = 1000;
-  const store = createTeamStore({ storage, now: () => time, createId: () => `test-${++sequence}`, ...options });
+  const adapter = createTeamStorage({ getStorage: () => storage, ...options });
+  const store = createTeamRepository({ adapter, now: () => time, createId: () => `test-${++sequence}` });
   return { store, storage, values, advance: () => { time += 1000; } };
+}
+
+function saveNew(store, draft) {
+  const { record, revision } = store.load(draft.id);
+  assert.equal(record, null);
+  return store.save(draft, { expectedRevision: revision }).record;
 }
 
 test('saves independent teams and preserves member order without mutating resources', () => {
   const { store, advance } = setup();
-  const first = store.save(store.create(' Episode one '), { expectedRaw: null });
+  const first = saveNew(store, store.create(' Episode one '));
   advance();
-  store.save(store.create('Episode two'), { expectedRaw: null });
+  saveNew(store, store.create('Episode two'));
   assert.deepEqual(store.list().teams.map(record => record.name), ['Episode two', 'Episode one']);
-  const original = store.readRaw(first.id);
+  const original = store.load(first.id).revision;
   first.members = [{ number: 1000, name: null }, { number: 1, name: null }];
   first.note = 'Pick the spooky one.\nCheck abilities.';
   advance();
-  const updated = store.save(first, { expectedRaw: original });
+  const { record: updated } = store.save(first, { expectedRevision: original });
   assert.deepEqual(updated.members.map(member => member.number), [1000, 1]);
   assert.equal(store.list().teams[0].id, first.id);
   updated.note = 'Mutated outside the store';
@@ -37,8 +45,8 @@ test('saves independent teams and preserves member order without mutating resour
 
 test('records persist across store instances and have no API-cache expiry', () => {
   const { store, storage } = setup();
-  const record = store.save(store.create());
-  const later = createTeamStore({ storage, now: () => Date.now() + 365 * 86400000 });
+  const record = saveNew(store, store.create());
+  const later = createTeamRepository({ adapter: createTeamStorage({ getStorage: () => storage }), now: () => Date.now() + 365 * 86400000 });
   assert.deepEqual(later.list().teams, [record]);
 });
 
@@ -76,11 +84,11 @@ test('legacy reads and exports convert without rewriting original records', () =
     members: [12, 102, 210].map(number => ({ number, name: null })), searchContext: 12,
     createdAt: original.createdAt, updatedAt: original.updatedAt,
   });
-  assert.equal(store.readRaw(team.id), raw);
+  assert.equal(values.get(TEAM_PREFIX + team.id), raw);
   assert.deepEqual(JSON.parse(store.exportBackup()), { version: 2, teams: [team] });
-  assert.equal(store.readRaw(team.id), raw);
-  const updated = store.save({ ...team, members: [...team.members, { number: 4 }] }, { expectedRaw: raw });
-  assert.equal(JSON.parse(store.readRaw(team.id)).version, 2);
+  assert.equal(values.get(TEAM_PREFIX + team.id), raw);
+  const { record: updated } = store.save({ ...team, members: [...team.members, { number: 4 }] }, { expectedRevision: store.load(team.id).revision });
+  assert.equal(JSON.parse(values.get(TEAM_PREFIX + team.id)).version, 2);
   assert.deepEqual(updated.members.map(member => member.number), [12, 102, 210, 4]);
 });
 
@@ -90,7 +98,7 @@ test('legacy imports skip equivalent converted teams and preserve conflicts as c
   assert.equal(store.importBackup(backup).imported, 1);
   assert.equal(store.importBackup(backup).skipped, 1);
   const old = store.list().teams[0];
-  store.save({ ...old, note: 'Changed in the new app' });
+  store.save({ ...old, note: 'Changed in the new app' }, { expectedRevision: store.load(old.id).revision });
   assert.equal(store.importBackup(backup).imported, 1);
   assert.deepEqual(store.list().teams.map(team => team.note).sort(), ['Changed in the new app', legacy().note].sort());
   assert.equal(storage.length, 2);
@@ -107,7 +115,7 @@ test('mixed stored versions support ordered teams larger than six and repeated r
   const { store, values } = setup();
   values.set(TEAM_PREFIX + 'legacy', JSON.stringify(legacy()));
   const numbers = [1025, 4, 1, 12, 34, 6, 98, 500];
-  const team = store.save({ ...store.create(), members: numbers.map(number => ({ number, name: null })) });
+  const team = saveNew(store, { ...store.create(), members: numbers.map(number => ({ number, name: null })) });
   assert.deepEqual(store.list().teams.find(item => item.id === team.id).members.map(member => member.number), numbers);
   assert.equal(store.list().teams.length, 2);
   const target = setup();
@@ -118,7 +126,7 @@ test('mixed stored versions support ordered teams larger than six and repeated r
 
 test('library capacity failures retain saved data and allow a standalone recovery export', () => {
   const { store, values } = setup();
-  const base = { ...store.create(), note: 'x'.repeat(1000) };
+  const base = { ...store.create(), note: 'é'.repeat(1000) };
   // Seed a readable library at its byte boundary without thousands of writes.
   const records = [];
   while (Buffer.byteLength(JSON.stringify({ version: 2, teams: records }, null, 2)) < MAX_BACKUP_BYTES - 2600) {
@@ -128,14 +136,15 @@ test('library capacity failures retain saved data and allow a standalone recover
   }
   const draft = { ...store.create('Recovery'), members: Array.from({ length: 100 }, (_, index) => ({ number: index + 1, name: null })) };
   const before = new Map(values);
-  assert.throws(() => store.save(draft), /library is full/);
+  assert.ok(JSON.stringify({ version: 2, teams: [...records, draft] }, null, 2).length < MAX_BACKUP_BYTES);
+  assert.throws(() => saveNew(store, draft), { category: 'library-full' });
   assert.deepEqual(values, before);
   assert.deepEqual(JSON.parse(store.exportBackup(draft, { onlyCurrent: true })).teams, [draft]);
 });
 
 test('unreadable and future records remain untouched alongside readable records', () => {
   const { store, values } = setup();
-  const good = store.save(store.create());
+  const good = saveNew(store, store.create());
   values.set(TEAM_PREFIX + 'corrupt', '{');
   values.set(TEAM_PREFIX + 'future', JSON.stringify({ ...good, id: 'future', version: 3 }));
   values.set(TEAM_PREFIX + 'wrong-id', JSON.stringify(good));
@@ -147,36 +156,36 @@ test('unreadable and future records remain untouched alongside readable records'
 });
 
 test('blocked storage and quota failures never report a successful write', () => {
-  const absent = setup({ storage: null });
+  const absent = setup({ getStorage: () => null });
   const draft = absent.store.create();
   assert.equal(absent.store.list().unavailable, true);
-  assert.throws(() => absent.store.save(draft), /unavailable/);
+  assert.throws(() => absent.store.save(draft), { category: 'unavailable' });
   assert.deepEqual(JSON.parse(absent.store.exportBackup(draft)).teams, [draft]);
   const { store, storage } = setup();
-  const record = store.save(store.create());
-  const raw = store.readRaw(record.id);
+  const record = saveNew(store, store.create());
+  const revision = store.load(record.id).revision;
   storage.setItem = () => { throw new DOMException('Full', 'QuotaExceededError'); };
   const edited = { ...record, note: 'Still recoverable' };
-  assert.throws(() => store.save(edited), /Could not save/);
-  assert.equal(store.readRaw(record.id), raw);
+  assert.throws(() => store.save(edited, { expectedRevision: revision }), { category: 'quota' });
+  assert.deepEqual(store.load(record.id), { record, revision });
   assert.equal(JSON.parse(store.exportBackup(edited)).teams[0].note, 'Still recoverable');
 });
 
 test('optimistic checks protect other-tab updates and deletions', () => {
   const { store, values } = setup();
-  const record = store.save(store.create());
-  const raw = store.readRaw(record.id);
+  const record = saveNew(store, store.create());
+  const revision = store.load(record.id).revision;
   values.set(TEAM_PREFIX + record.id, JSON.stringify({ ...record, note: 'Another tab' }));
-  assert.throws(() => store.save({ ...record, note: 'Stale tab' }, { expectedRaw: raw }), { name: 'ConflictError' });
-  assert.throws(() => store.remove(record.id, { expectedRaw: raw }), { name: 'ConflictError' });
+  assert.throws(() => store.save({ ...record, note: 'Stale tab' }, { expectedRevision: revision }), { category: 'conflict' });
+  assert.throws(() => store.remove(record.id, { expectedRevision: revision }), { category: 'conflict' });
   values.delete(TEAM_PREFIX + record.id);
-  assert.throws(() => store.save(record, { expectedRaw: raw }), { name: 'ConflictError' });
+  assert.throws(() => store.save(record, { expectedRevision: revision }), { category: 'conflict' });
   assert.equal(values.size, 0);
 });
 
 test('backups round trip, skip matching IDs, and import ID conflicts as copies', () => {
   const first = setup();
-  const saved = first.store.save({ ...first.store.create('My run'), members: [{ number: 10, name: null }], note: 'Episode 3' });
+  const saved = saveNew(first.store, { ...first.store.create('My run'), members: [{ number: 10, name: null }], note: 'Episode 3' });
   const text = first.store.exportBackup();
   const other = setup();
   assert.deepEqual(other.store.importBackup(text), { imported: 1, skipped: 0, failed: 0, errors: [] });
@@ -185,11 +194,11 @@ test('backups round trip, skip matching IDs, and import ID conflicts as copies',
   // Inject IDs from a different device; its generator must make a fresh ID.
   const conflicting = JSON.parse(text);
   conflicting.teams[0].note = 'Different edits';
-  const copyStore = createTeamStore({ storage: other.storage, now: () => 2000, createId: () => 'import-copy' });
+  const copyStore = createTeamRepository({ adapter: createTeamStorage({ getStorage: () => other.storage }), now: () => 2000, createId: () => 'import-copy' });
   assert.equal(copyStore.importBackup(JSON.stringify(conflicting)).imported, 1);
   assert.equal(copyStore.list().teams.length, 2);
-  assert.equal(JSON.parse(copyStore.readRaw(saved.id)).note, 'Episode 3');
-  assert.equal(JSON.parse(copyStore.readRaw('import-copy')).note, 'Different edits');
+  assert.equal(copyStore.load(saved.id).record.note, 'Episode 3');
+  assert.equal(copyStore.load('import-copy').record.note, 'Different edits');
 });
 
 test('a conflicting unreadable ID is preserved when a valid copy is restored', () => {
@@ -231,8 +240,8 @@ test('partial import reports failed records and preserves previous successes', (
 
 test('exporting current edits replaces only that record, with a standalone recovery option', () => {
   const { store } = setup();
-  const first = store.save(store.create('First'));
-  store.save(store.create('Second'));
+  const first = saveNew(store, store.create('First'));
+  saveNew(store, store.create('Second'));
   const pending = { ...first, note: 'Not yet persisted' };
   const backup = JSON.parse(store.exportBackup(pending));
   assert.equal(backup.teams.length, 2);
@@ -243,7 +252,7 @@ test('exporting current edits replaces only that record, with a standalone recov
 
 test('cache quota recovery never prunes saved teams', async () => {
   const { store, storage, values } = setup();
-  const saved = store.save(store.create('Keep forever'));
+  const saved = saveNew(store, store.create('Keep forever'));
   const expired = 'dexpermuter:v1:https://pokeapi.co/api/v2/generation/1/';
   values.set(expired, JSON.stringify({ savedAt: 0, data: { id: 1 } }));
   const set = storage.setItem;
@@ -259,19 +268,107 @@ test('cache quota recovery never prunes saved teams', async () => {
 
 test('delete removes only the requested team', () => {
   const { store, values } = setup();
-  const first = store.save(store.create());
-  const second = store.save(store.create());
+  const first = saveNew(store, store.create());
+  const second = saveNew(store, store.create());
   values.set('other-app', 'keep');
-  store.remove(first.id, { expectedRaw: store.readRaw(first.id) });
+  store.remove(first.id, { expectedRevision: store.load(first.id).revision });
   assert.deepEqual(store.list().teams, [second]);
   assert.equal(values.get('other-app'), 'keep');
 });
 
 test('a conflict backup preserves both saved and in-memory edits under separate IDs', () => {
   const { store } = setup();
-  const saved = store.save(store.create());
+  const saved = saveNew(store, store.create());
   const backup = JSON.parse(store.exportBackup({ ...saved, note: 'Local conflicting edit' }, { asCopy: true }));
   assert.equal(backup.teams.length, 2);
   assert.equal(new Set(backup.teams.map(record => record.id)).size, 2);
   assert.deepEqual(backup.teams.map(record => record.note), ['', 'Local conflicting edit']);
+});
+
+test('revision tokens compare exact bytes and are scoped to a team and adapter', () => {
+  const { store, values, storage } = setup();
+  const draft = store.create();
+  const absent = store.load(draft.id).revision;
+  assert.equal(store.load(draft.id).revision, absent);
+  assert.throws(() => store.save(draft), { category: 'conflict' });
+  assert.throws(() => store.save(store.create(), { expectedRevision: absent }), { category: 'conflict' });
+  const foreign = createTeamStorage({ getStorage: () => storage }).read(draft.id).revision;
+  assert.throws(() => store.save(draft, { expectedRevision: foreign }), { category: 'conflict' });
+  const saved = store.save(draft, { expectedRevision: absent });
+  assert.equal(store.load(draft.id).revision, saved.revision);
+  const raw = JSON.stringify(saved.record, null, 2);
+  values.set(TEAM_PREFIX + draft.id, raw);
+  assert.deepEqual(store.load(draft.id).record, saved.record);
+  assert.notEqual(store.load(draft.id).revision, saved.revision);
+  store.exportBackup();
+  assert.throws(() => store.save(draft, { expectedRevision: saved.revision }), { category: 'conflict' });
+  assert.equal(values.get(TEAM_PREFIX + draft.id), raw);
+});
+
+test('blocked storage reads fail distinctly and leave current-team exports usable', () => {
+  const { store, storage } = setup();
+  const draft = store.create();
+  const revision = store.load(draft.id).revision;
+  saveNew(store, store.create('Existing'));
+  storage.getItem = () => { throw new DOMException('Private detail', 'SecurityError'); };
+  assert.equal(store.list().unavailable, true);
+  assert.throws(() => store.save(draft, { expectedRevision: revision }), { category: 'access-blocked' });
+  assert.deepEqual(JSON.parse(store.exportBackup(draft, { onlyCurrent: true })).teams, [draft]);
+});
+
+for (const outcome of ['success', 'quota', 'edited', 'deleted', 'hook error', 'blocked']) {
+  test(`quota recovery handles ${outcome} without overwriting another revision`, () => {
+    let recoveries = 0;
+    const { store, values, storage } = setup({
+      recoverLegacyQuota() {
+        recoveries += 1;
+        if (outcome === 'edited') values.set(key, remote);
+        if (outcome === 'deleted') values.delete(key);
+        if (outcome === 'hook error') throw new Error('Failed to recover');
+      },
+    });
+    const saved = saveNew(store, store.create());
+    const key = TEAM_PREFIX + saved.id;
+    const remote = JSON.stringify({ ...saved, note: 'Other tab' });
+    const revision = store.load(saved.id).revision;
+    const original = values.get(key);
+    let writes = 0;
+    storage.setItem = (key, raw) => {
+      writes += 1;
+      if (outcome === 'blocked') throw new DOMException('Blocked', 'SecurityError');
+      if (writes === 1 || outcome === 'quota') throw new DOMException('Full', 'QuotaExceededError');
+      values.set(key, raw);
+    };
+    const draft = { ...saved, note: 'Local edit' };
+    const save = () => store.save(draft, { expectedRevision: revision });
+    if (outcome === 'success') assert.equal(save().record.note, draft.note);
+    else {
+      const category = { edited: 'conflict', deleted: 'conflict', blocked: 'access-blocked' }[outcome] ?? 'quota';
+      assert.throws(save, { category });
+      assert.equal(values.get(key), { edited: remote, deleted: undefined, quota: original, blocked: original, 'hook error': original }[outcome]);
+      assert.deepEqual(JSON.parse(store.exportBackup(draft, { onlyCurrent: true })).teams, [draft]);
+    }
+    assert.equal(writes, ['success', 'quota'].includes(outcome) ? 2 : 1);
+    assert.equal(recoveries, outcome === 'blocked' ? 0 : 1);
+  });
+}
+
+test('storage subscriptions filter areas and namespaces and detach on unsubscribe or close', () => {
+  const target = new EventTarget();
+  const storage = {};
+  const adapter = createTeamStorage({ getStorage: () => storage, eventTarget: target });
+  const changes = [];
+  const listener = change => changes.push(change);
+  const emit = (key, storageArea = storage) => target.dispatchEvent(Object.assign(new Event('storage'), { key, storageArea }));
+  const unsubscribe = adapter.subscribe(listener);
+  emit('other-app');
+  emit(TEAM_PREFIX + 'team', {});
+  emit(TEAM_PREFIX + 'team');
+  emit(null);
+  unsubscribe();
+  emit(TEAM_PREFIX + 'ignored');
+  adapter.subscribe(listener);
+  adapter.close();
+  emit(null);
+  assert.deepEqual(changes, [{ id: 'team' }, { id: null }]);
 });

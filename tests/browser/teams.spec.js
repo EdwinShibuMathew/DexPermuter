@@ -1,6 +1,6 @@
 import { readFile } from 'node:fs/promises';
 import { test, expect, apiData, freezeTime, submit } from './fixtures.js';
-import { TEAM_PREFIX } from '../../js/teams.js';
+import { TEAM_PREFIX } from '../../js/storage/team-storage.js';
 
 const memberButton = (page, number) => page.locator(`#results-grid .team-member-button[data-number="${number}"]`);
 const row = (page, number) => page.locator(`#team-roster > li[data-number="${number}"]`);
@@ -259,6 +259,25 @@ test('note autosave retains focused roster controls and search input', async ({ 
   expect((await records(page))[0].note).toBe('Another pending note');
 });
 
+test('visibility and unload handlers synchronously flush pending notes', async ({ page }) => {
+  await freezeTime(page);
+  await page.goto('./');
+  await newTeam(page);
+  const notes = page.getByLabel('Team notes', { exact: true });
+  await notes.fill('Save when hidden');
+  expect((await records(page))[0].note).toBe('');
+  await page.evaluate(() => {
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+    document.dispatchEvent(new Event('visibilitychange'));
+    delete document.visibilityState;
+  });
+  expect((await records(page))[0].note).toBe('Save when hidden');
+  await notes.fill('Save on unload');
+  const mayLeave = await page.evaluate(() => window.dispatchEvent(new Event('beforeunload', { cancelable: true })));
+  expect(mayLeave).toBe(true);
+  expect((await records(page))[0].note).toBe('Save on unload');
+});
+
 test('legacy saves and backups become editable teams without eager writes or traffic', async ({ page, api }) => {
   const legacy = legacyRecord();
   await page.addInitScript(({ prefix, record }) => localStorage.setItem(prefix + record.id, JSON.stringify(record)), { prefix: TEAM_PREFIX, record: legacy });
@@ -338,6 +357,30 @@ test('failed saves allow searching but protect team switches and recover on retr
   await page.getByRole('button', { name: 'Retry save', exact: true }).click();
   expect((await records(page))[0].note).toBe('Keep these edits');
   await expect(page.locator('#team-status')).toHaveText('Saved on this device.');
+});
+
+test('blocked storage on first save retains an exportable draft and allows retry', async ({ page }) => {
+  await page.addInitScript(() => {
+    const descriptor = Object.getOwnPropertyDescriptor(window, 'localStorage');
+    window.__allowStorageAccess = false;
+    Object.defineProperty(window, 'localStorage', {
+      ...descriptor,
+      get() {
+        if (!window.__allowStorageAccess) throw new DOMException('Blocked', 'SecurityError');
+        return descriptor.get.call(window);
+      },
+    });
+  });
+  await page.goto('./');
+  await submit(page, '1');
+  await memberButton(page, 1).click();
+  await expect(page.locator('#team-error')).toContainText('access is blocked');
+  const backup = await downloadBackup(page, '#backup-current');
+  expect(backup.teams[0].members.map(member => member.number)).toEqual([1]);
+  await page.evaluate(() => { window.__allowStorageAccess = true; });
+  await page.getByRole('button', { name: 'Retry save', exact: true }).click();
+  await expect(page.locator('#team-status')).toHaveText('Saved on this device.');
+  expect((await records(page))[0].id).toBe(backup.teams[0].id);
 });
 
 test('other-tab changes pause autosave and preserve both versions through copy and backup', async ({ page, context }) => {

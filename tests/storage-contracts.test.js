@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createTeamStore, TEAM_PREFIX, validateTeam } from '../js/teams.js';
+import { createTeamRepository, validateTeam } from '../js/teams.js';
+import { createTeamStorage, TEAM_PREFIX } from '../js/storage/team-storage.js';
 import { createApiClient } from '../js/api.js';
 import { estimateRecordBytes, legacyCacheUrl } from '../js/storage/contracts.js';
 import { StorageError, classifyStorageError, storageDiagnostic } from '../js/storage/errors.js';
@@ -22,7 +23,7 @@ test('legacy reads preserve bytes while exposing a v2 view; v2 preserves member 
   const storage = storageFixture();
   const raw = JSON.stringify(legacyTeam, null, 4);
   storage.setItem(TEAM_PREFIX + legacyTeam.id, raw);
-  const store = createTeamStore({ storage });
+  const store = createTeamRepository({ adapter: createTeamStorage({ getStorage: () => storage }) });
   const result = store.list();
   assert.equal(result.unreadable, 0);
   assert.deepEqual(result.teams[0].members.map(member => member.number), [1, 10, 100]);
@@ -33,7 +34,8 @@ test('legacy reads preserve bytes while exposing a v2 view; v2 preserves member 
 
 test('v1 and v2 backups round-trip as v2 without losing notes, context, or order', () => {
   for (const backup of backups) {
-    const store = createTeamStore({ storage: storageFixture(), now: () => Date.parse(orderedTeam.createdAt) });
+    const storage = storageFixture();
+    const store = createTeamRepository({ adapter: createTeamStorage({ getStorage: () => storage }), now: () => Date.parse(orderedTeam.createdAt) });
     assert.deepEqual(store.importBackup(JSON.stringify(backup)), { imported: 1, skipped: 0, failed: 0, errors: [] });
     const expected = validateTeam((backup.teams ?? backup.challenges)[0]);
     assert.deepEqual(JSON.parse(store.exportBackup()), { version: 2, teams: [expected] });
