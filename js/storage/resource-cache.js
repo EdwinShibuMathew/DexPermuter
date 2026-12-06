@@ -267,7 +267,30 @@ export function createResourceCache({
     });
   }
 
-  function stageLegacy(value) {
+  // undefined means persistence is unavailable; null means it did not confirm a copy.
+  async function transferLegacy(record, isCurrent) {
+    const { url } = record;
+    const insert = await run('write', (backend, signal) =>
+      backend.put(record, { ifRevision: null, signal }));
+    if (!isCurrent()) return null;
+    if (insert?.status === 'stored') return record;
+    if (!insert) return undefined;
+
+    const value = await run('read', (backend, signal) => backend.get(url, { signal }));
+    if (!isCurrent()) return null;
+    if (!persistent) return undefined;
+    const time = now();
+    const stored = prepare(value, url, time);
+    if (!stored) return null;
+    if (stored.savedAt >= record.savedAt) return stored;
+    if (!fresh(record, time) || stored.revision === record.revision) return null;
+    const replacement = await run('write', (backend, signal) =>
+      backend.put(record, { ifRevision: stored.revision, signal }));
+    if (!isCurrent()) return null;
+    return replacement?.status === 'stored' ? record : replacement ? null : undefined;
+  }
+
+  function stageLegacy(value, { transfer = true } = {}) {
     if (closed) return false;
     const time = now();
     const url = value?.url;
@@ -275,29 +298,44 @@ export function createResourceCache({
     if (!record || record.estimatedBytes > maxBytes || maxEntries === 0 ||
         (current(url, time)?.savedAt ?? -1) >= record.savedAt) return false;
 
-    let admitted = false;
-    void track(url, async state => {
-      admitted = admit(record, time);
-      if (!admitted) return;
-      const mutation = ++nextMutation;
-      state.latest = mutation;
-      const result = await run('write', (backend, signal) =>
-        backend.put(record, { ifRevision: null, signal }));
-      if (result?.status !== 'skipped' || state.latest !== mutation || closed) return;
-
-      const value = await run('read', (backend, signal) => backend.get(url, { signal }));
-      if (closed || state.latest !== mutation) return;
-      const readAt = now();
-      const stored = prepare(value, url, readAt);
-      if (!stored) return;
-      if (stored.savedAt < record.savedAt && stored.revision !== record.revision && fresh(record, readAt)) {
-        await run('write', (backend, signal) =>
-          backend.put(record, { ifRevision: stored.revision, signal }));
-      } else if (stored.savedAt > record.savedAt && current(url, readAt)?.revision === record.revision) {
-        admit(stored, readAt);
-      }
-    });
+    const admitted = admit(record, time);
+    if (admitted && transfer) {
+      void track(url, async state => {
+        const mutation = ++nextMutation;
+        state.latest = mutation;
+        const stored = await transferLegacy(record, () => !closed && state.latest === mutation);
+        const readAt = now();
+        if (!closed && state.latest === mutation && stored?.savedAt > record.savedAt &&
+            fresh(stored, readAt) && current(url, readAt)?.revision === record.revision) {
+          admit(stored, readAt);
+        }
+      });
+    }
     return admitted;
+  }
+
+  async function migrateLegacy(value) {
+    if (closed) return false;
+    const url = value?.url;
+    const record = isCanonicalCacheUrl(url) && prepare(value, url, now());
+    if (!record) return false;
+    return track(url, async state => {
+      const revision = state.latest;
+      const isCurrent = () => !closed && state.latest === revision;
+      const stored = persistent ? await transferLegacy(record, isCurrent) : undefined;
+      if (!isCurrent()) return false;
+      const time = now();
+      const existing = current(url, time);
+      if (stored) {
+        // A synchronous bridge may have warmed memory with the older legacy copy.
+        if (existing && stored.savedAt > existing.savedAt && fresh(stored, time)) admit(stored, time);
+        return true;
+      }
+      if (stored === null) return false;
+      if (existing && existing.savedAt >= record.savedAt) return memory.has(url);
+      return fresh(record, time) && record.estimatedBytes <= maxBytes &&
+        maxEntries > 0 && admit(record, time);
+    });
   }
 
   async function remove(url, { ifRevision } = {}) {
@@ -380,5 +418,5 @@ export function createResourceCache({
     return closePromise;
   }
 
-  return { peek, get, put, stageLegacy, remove, retain, release, settled, close };
+  return { peek, get, put, stageLegacy, migrateLegacy, remove, retain, release, settled, close };
 }

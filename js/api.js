@@ -182,7 +182,7 @@ function validateEvolutionData(data) {
 }
 
 /** Check only the resource fields this application consumes, not the full API schema. */
-function validateResource(url, data) {
+export function validateResource(url, data) {
   if (!isObject(data)) throw new ApiError('PokéAPI returned invalid data. Please retry.');
   const family = new URL(url).pathname.match(/^\/api\/v2\/(pokemon|pokemon-species|evolution-chain)\/[^/]+\/?$/)?.[1];
   if (family === 'pokemon') validatePokemonData(data);

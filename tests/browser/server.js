@@ -16,6 +16,7 @@ const assets = new Map([
   ['js/storage/contracts.js', ['js/storage/contracts.js', 'text/javascript; charset=utf-8']],
   ['js/storage/indexeddb-cache.js', ['js/storage/indexeddb-cache.js', 'text/javascript; charset=utf-8']],
   ['js/storage/resource-cache.js', ['js/storage/resource-cache.js', 'text/javascript; charset=utf-8']],
+  ['js/storage/legacy-cache.js', ['js/storage/legacy-cache.js', 'text/javascript; charset=utf-8']],
   ['js/team-ui.js', ['js/team-ui.js', 'text/javascript; charset=utf-8']],
   ['js/api.js', ['js/api.js', 'text/javascript; charset=utf-8']],
   ['js/permute.js', ['js/permute.js', 'text/javascript; charset=utf-8']],
