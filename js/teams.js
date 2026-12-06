@@ -2,6 +2,8 @@ import { permuteDexNumber, validateDexNumber } from './permute.js';
 import { StorageError } from './storage/errors.js';
 
 export const MAX_BACKUP_BYTES = 1024 * 1024;
+const RESTORE_BATCH_SIZE = 10;
+const RESTORE_BATCH_MS = 12;
 
 function bytes(text) {
   return new TextEncoder().encode(text).byteLength;
@@ -65,7 +67,12 @@ function decode(id, raw) {
 }
 
 /** @returns {import('./storage/contracts.js').TeamRepository} */
-export function createTeamRepository({ adapter, now = Date.now, createId = () => globalThis.crypto.randomUUID() }) {
+export function createTeamRepository({
+  adapter,
+  now = Date.now,
+  createId = () => globalThis.crypto.randomUUID(),
+  yieldRestore = () => new Promise(resolve => setTimeout(resolve, 0)),
+}) {
   function load(id) {
     const { raw, revision } = adapter.read(id);
     return { record: raw === null ? null : decode(id, raw), revision };
@@ -121,7 +128,7 @@ export function createTeamRepository({ adapter, now = Date.now, createId = () =>
     return text;
   }
 
-  function importBackup(text) {
+  async function importBackup(text) {
     if (typeof text !== 'string' || bytes(text) > MAX_BACKUP_BYTES) throw new Error('Choose a JSON backup no larger than 1 MiB.');
     let envelope;
     try { envelope = JSON.parse(text); } catch { throw new Error('This file is not a valid JSON backup.'); }
@@ -131,7 +138,9 @@ export function createTeamRepository({ adapter, now = Date.now, createId = () =>
     const records = entries.map(validateTeam);
     if (new Set(records.map(record => record.id)).size !== records.length) throw new Error('The backup contains duplicate team identifiers.');
     const report = { imported: 0, skipped: 0, failed: 0, errors: [] };
-    for (const record of records) {
+    let batchStart = performance.now();
+    let batchCount = 0;
+    for (const [index, record] of records.entries()) {
       try {
         let { raw, revision } = adapter.read(record.id);
         if (raw !== null) {
@@ -139,17 +148,26 @@ export function createTeamRepository({ adapter, now = Date.now, createId = () =>
           try { existing = decode(record.id, raw); } catch { /* Preserve unreadable originals by importing a copy. */ }
           if (existing && ['name', 'searchContext', 'note', 'members'].every(key => JSON.stringify(existing[key]) === JSON.stringify(record[key]))) {
             report.skipped += 1;
-            continue;
+          } else {
+            record.id = createId();
+            ({ raw, revision } = adapter.read(record.id));
+            if (raw !== null) throw new StorageError('conflict');
           }
-          record.id = createId();
-          ({ raw, revision } = adapter.read(record.id));
-          if (raw !== null) throw new StorageError('conflict');
         }
-        save(record, { expectedRevision: revision });
-        report.imported += 1;
+        if (raw === null) {
+          save(record, { expectedRevision: revision });
+          report.imported += 1;
+        }
       } catch (error) {
         report.failed += 1;
         report.errors.push(`${record.name}: ${error.message}`);
+      }
+      batchCount += 1;
+      if (index + 1 < records.length &&
+          (batchCount >= RESTORE_BATCH_SIZE || performance.now() - batchStart >= RESTORE_BATCH_MS)) {
+        await yieldRestore();
+        batchStart = performance.now();
+        batchCount = 0;
       }
     }
     return report;

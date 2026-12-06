@@ -648,10 +648,12 @@ test('restore validates all records, reports partial failures and preserves unre
   await expect(page.locator('#team-recovery')).toContainText('1 saved record');
   const first = backupRecord('partial-1', '<img src=x onerror=alert(1)>');
   await restore(page, { version: 2, teams: [first, { ...backupRecord('invalid'), members: [{ number: 1026 }] }] });
-  await expect(page.locator('#team-error')).toContainText('1 to 1025');
+  await expect(page.locator('#backup-status')).toContainText('1 to 1025');
+  await expect(page.locator('#import-teams')).toBeEnabled();
+  await expect(page.locator('#export-teams')).toBeEnabled();
   expect(await page.evaluate(prefix => Object.keys(localStorage).filter(key => key.startsWith(prefix)).length, TEAM_PREFIX)).toBe(1);
   await restore(page, { version: 2, teams: [first, backupRecord('partial-2')] });
-  await expect(page.locator('#backup-status')).toHaveText('1 imported · 0 skipped · 1 failed.');
+  await expect(page.locator('#backup-status')).toContainText('1 imported · 0 skipped · 1 failed.');
   await openLibrary(page);
   await expect(page.locator('#team-list strong')).toHaveText(first.name);
   expect(await page.locator('#team-list img').count()).toBe(0);
@@ -659,3 +661,32 @@ test('restore validates all records, reports partial failures and preserves unre
   expect(api.calls).toHaveLength(0);
 });
 
+
+test('bulk restore yields to browser tasks before all teams are saved', async ({ page }) => {
+  await page.addInitScript(prefix => {
+    let writes = 0;
+    const set = Storage.prototype.setItem;
+    Storage.prototype.setItem = function (key, value) {
+      set.call(this, key, value);
+      if (!key.startsWith(prefix) || ++writes !== 1) return;
+      setTimeout(() => {
+        window.__restoreHeartbeat = {
+          writes,
+          restoreDisabled: document.querySelector('#import-teams').disabled,
+          exportDisabled: document.querySelector('#export-teams').disabled,
+          status: document.querySelector('#backup-status').textContent,
+        };
+      }, 0);
+    };
+  }, TEAM_PREFIX);
+  await page.goto('./');
+  const teams = Array.from({ length: 100 }, (_, index) => backupRecord(`bulk-${index}`));
+  await restore(page, { version: 2, teams });
+  await expect(page.locator('#backup-status')).toHaveText('100 imported · 0 skipped · 0 failed.');
+  const heartbeat = await page.evaluate(() => window.__restoreHeartbeat);
+  expect(heartbeat).toMatchObject({ restoreDisabled: true, exportDisabled: true, status: 'Restoring backup…' });
+  expect(heartbeat.writes).toBeGreaterThan(0);
+  expect(heartbeat.writes).toBeLessThan(teams.length);
+  await expect(page.locator('#import-teams')).toBeEnabled();
+  await expect(page.locator('#export-teams')).toBeEnabled();
+});

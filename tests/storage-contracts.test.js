@@ -32,11 +32,11 @@ test('legacy reads preserve bytes while exposing a v2 view; v2 preserves member 
   assert.deepEqual(validateTeam(orderedTeam), orderedTeam);
 });
 
-test('v1 and v2 backups round-trip as v2 without losing notes, context, or order', () => {
+test('v1 and v2 backups round-trip as v2 without losing notes, context, or order', async () => {
   for (const backup of backups) {
     const storage = storageFixture();
     const store = createTeamRepository({ adapter: createTeamStorage({ getStorage: () => storage }), now: () => Date.parse(orderedTeam.createdAt) });
-    assert.deepEqual(store.importBackup(JSON.stringify(backup)), { imported: 1, skipped: 0, failed: 0, errors: [] });
+    assert.deepEqual(await store.importBackup(JSON.stringify(backup)), { imported: 1, skipped: 0, failed: 0, errors: [] });
     const expected = validateTeam((backup.teams ?? backup.challenges)[0]);
     assert.deepEqual(JSON.parse(store.exportBackup()), { version: 2, teams: [expected] });
   }

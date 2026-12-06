@@ -83,7 +83,7 @@
  * @property {(id: string, options: {expectedRevision: RevisionToken}) => void} assertRevision Throws if the stored bytes differ.
  * @property {(id: string, options: {expectedRevision: RevisionToken}) => void} remove
  * @property {(current?: TeamRecord|null, options?: {onlyCurrent?: boolean, asCopy?: boolean}) => string} exportBackup
- * @property {(text: string) => {imported: number, skipped: number, failed: number, errors: string[]}} importBackup
+ * @property {(text: string) => Promise<{imported: number, skipped: number, failed: number, errors: string[]}>} importBackup
  * @property {(listener: (change: TeamChange) => void) => (() => void)} subscribe
  * @property {() => void} close Unsubscribe native events; no deletion.
  *

@@ -41,6 +41,9 @@ and key-ownership helpers. `js/storage/errors.js` classifies sanitized failures.
   it immediately before mutation, and fail visibly on conflict. Tokens are never
   persisted in backups. This is optimistic detection, not a cross-tab transaction
   guarantee. Keep raw bytes unchanged until an explicit save.
+- Restore validates the complete backup before any writes. It yields between
+  batches and applies the same synchronous capacity and revision checks to each
+  team saved. Its promise resolves to the per-record results.
 - `subscribe` emits `{id}` or `{id:null}` for a library invalidation; listeners
   re-read through the repository. Close detaches events without deleting records.
 - The cache contains only disposable, validated public API responses. No fallback,

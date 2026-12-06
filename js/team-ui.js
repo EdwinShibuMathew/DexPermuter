@@ -40,6 +40,8 @@ export function createTeamWorkspace({ root, onSelectionChange, inspectMember, re
   const library = find('#team-list');
   const roster = find('#team-roster');
   const fileInput = find('#team-backup-file');
+  const exportButton = find('#export-teams');
+  const restoreButton = find('#import-teams');
   const rows = new Map();
   const names = new Map();
   let active = null;
@@ -335,22 +337,29 @@ export function createTeamWorkspace({ root, onSelectionChange, inspectMember, re
       persist();
     } catch (error) { showError(error.message); }
   });
-  find('#export-teams').addEventListener('click', () => download());
+  exportButton.addEventListener('click', () => download());
   find('#backup-current').addEventListener('click', () => download(true));
-  find('#import-teams').addEventListener('click', () => fileInput.click());
+  restoreButton.addEventListener('click', () => fileInput.click());
   fileInput.addEventListener('change', async () => {
     const file = fileInput.files[0];
-    if (!file) return;
-    persist();
+    if (!file || restoreButton.disabled) return;
+    restoreButton.disabled = true;
+    exportButton.disabled = true;
+    showBackupStatus('Restoring backup…');
     try {
+      persist();
       if (file.size > MAX_BACKUP_BYTES) throw new Error('Choose a JSON backup no larger than 1 MiB.');
-      const report = repository.importBackup(await file.text());
-      showBackupStatus(`${report.imported} imported · ${report.skipped} skipped · ${report.failed} failed.`);
-      if (report.failed) showError(report.errors.join('\n'));
-      else if (!dirty && !conflicted) showError('');
+      const report = await repository.importBackup(await file.text());
+      const summary = `${report.imported} imported · ${report.skipped} skipped · ${report.failed} failed.`;
+      showBackupStatus([summary, ...report.errors].join('\n'), report.failed > 0);
       renderLibrary();
-    } catch (error) { showError(error.message); }
-    finally { fileInput.value = ''; }
+    } catch (error) {
+      showBackupStatus(`Could not restore backup. ${error.message}`, true);
+    } finally {
+      fileInput.value = '';
+      restoreButton.disabled = false;
+      exportButton.disabled = false;
+    }
   });
   repository.subscribe(({ id }) => {
     renderLibrary();

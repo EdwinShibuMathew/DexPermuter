@@ -92,26 +92,26 @@ test('legacy reads and exports convert without rewriting original records', () =
   assert.deepEqual(updated.members.map(member => member.number), [12, 102, 210, 4]);
 });
 
-test('legacy imports skip equivalent converted teams and preserve conflicts as copies', () => {
+test('legacy imports skip equivalent converted teams and preserve conflicts as copies', async () => {
   const { store, storage } = setup();
   const backup = JSON.stringify({ version: 1, challenges: [legacy()] });
-  assert.equal(store.importBackup(backup).imported, 1);
-  assert.equal(store.importBackup(backup).skipped, 1);
+  assert.equal((await store.importBackup(backup)).imported, 1);
+  assert.equal((await store.importBackup(backup)).skipped, 1);
   const old = store.list().teams[0];
   store.save({ ...old, note: 'Changed in the new app' }, { expectedRevision: store.load(old.id).revision });
-  assert.equal(store.importBackup(backup).imported, 1);
+  assert.equal((await store.importBackup(backup)).imported, 1);
   assert.deepEqual(store.list().teams.map(team => team.note).sort(), ['Changed in the new app', legacy().note].sort());
   assert.equal(storage.length, 2);
 });
 
-test('legacy validation still rejects invalid permutations before any import writes', () => {
+test('legacy validation still rejects invalid permutations before any import writes', async () => {
   const { store, values } = setup();
-  assert.throws(() => store.importBackup(JSON.stringify({ version: 1, challenges: [legacy(), { ...legacy('bad'), selectedNumbers: [4] }] })), /valid permutations/);
+  await assert.rejects(store.importBackup(JSON.stringify({ version: 1, challenges: [legacy(), { ...legacy('bad'), selectedNumbers: [4] }] })), /valid permutations/);
   assert.equal(values.size, 0);
-  assert.throws(() => store.importBackup(JSON.stringify({ version: 2, teams: [legacy()] })), /format or version/);
+  await assert.rejects(store.importBackup(JSON.stringify({ version: 2, teams: [legacy()] })), /format or version/);
 });
 
-test('mixed stored versions support ordered teams larger than six and repeated restores', () => {
+test('mixed stored versions support ordered teams larger than six and repeated restores', async () => {
   const { store, values } = setup();
   values.set(TEAM_PREFIX + 'legacy', JSON.stringify(legacy()));
   const numbers = [1025, 4, 1, 12, 34, 6, 98, 500];
@@ -119,8 +119,8 @@ test('mixed stored versions support ordered teams larger than six and repeated r
   assert.deepEqual(store.list().teams.find(item => item.id === team.id).members.map(member => member.number), numbers);
   assert.equal(store.list().teams.length, 2);
   const target = setup();
-  assert.equal(target.store.importBackup(store.exportBackup()).imported, 2);
-  assert.equal(target.store.importBackup(store.exportBackup()).skipped, 2);
+  assert.equal((await target.store.importBackup(store.exportBackup())).imported, 2);
+  assert.equal((await target.store.importBackup(store.exportBackup())).skipped, 2);
   assert.deepEqual(target.store.list().teams.find(item => item.id === team.id).members, team.members);
 });
 
@@ -194,34 +194,34 @@ test('optimistic checks protect other-tab updates and deletions', () => {
   assert.equal(values.size, 0);
 });
 
-test('backups round trip, skip matching IDs, and import ID conflicts as copies', () => {
+test('backups round trip, skip matching IDs, and import ID conflicts as copies', async () => {
   const first = setup();
   const saved = saveNew(first.store, { ...first.store.create('My run'), members: [{ number: 10, name: null }], note: 'Episode 3' });
   const text = first.store.exportBackup();
   const other = setup();
-  assert.deepEqual(other.store.importBackup(text), { imported: 1, skipped: 0, failed: 0, errors: [] });
+  assert.deepEqual(await other.store.importBackup(text), { imported: 1, skipped: 0, failed: 0, errors: [] });
   assert.equal(other.store.list().teams[0].note, saved.note);
-  assert.equal(other.store.importBackup(text).skipped, 1);
+  assert.equal((await other.store.importBackup(text)).skipped, 1);
   // Inject IDs from a different device; its generator must make a fresh ID.
   const conflicting = JSON.parse(text);
   conflicting.teams[0].note = 'Different edits';
   const copyStore = createTeamRepository({ adapter: createTeamStorage({ getStorage: () => other.storage }), now: () => 2000, createId: () => 'import-copy' });
-  assert.equal(copyStore.importBackup(JSON.stringify(conflicting)).imported, 1);
+  assert.equal((await copyStore.importBackup(JSON.stringify(conflicting))).imported, 1);
   assert.equal(copyStore.list().teams.length, 2);
   assert.equal(copyStore.load(saved.id).record.note, 'Episode 3');
   assert.equal(copyStore.load('import-copy').record.note, 'Different edits');
 });
 
-test('a conflicting unreadable ID is preserved when a valid copy is restored', () => {
+test('a conflicting unreadable ID is preserved when a valid copy is restored', async () => {
   const { store, values } = setup();
   const record = { ...store.create(), id: 'broken' };
   values.set(TEAM_PREFIX + record.id, 'not-json');
-  assert.equal(store.importBackup(JSON.stringify({ version: 2, teams: [record] })).imported, 1);
+  assert.equal((await store.importBackup(JSON.stringify({ version: 2, teams: [record] }))).imported, 1);
   assert.equal(values.get(TEAM_PREFIX + record.id), 'not-json');
   assert.equal(store.list().unreadable, 1);
 });
 
-test('backup validation rejects the entire malformed file before writing', () => {
+test('backup validation rejects the entire malformed file before writing', async () => {
   const { store, values } = setup();
   const valid = store.create();
   for (const text of [
@@ -229,12 +229,12 @@ test('backup validation rejects the entire malformed file before writing', () =>
     JSON.stringify({ version: 2, teams: [valid, { ...valid, id: 'different', members: [2] }] }),
     JSON.stringify({ version: 2, teams: [valid, valid] }), ' '.repeat(MAX_BACKUP_BYTES + 1),
   ]) {
-    assert.throws(() => store.importBackup(text));
+    await assert.rejects(store.importBackup(text));
     assert.equal(values.size, 0);
   }
 });
 
-test('partial import reports failed records and preserves previous successes', () => {
+test('partial import reports failed records and preserves previous successes', async () => {
   const { store, storage, values } = setup();
   const records = [store.create('First'), store.create('Second')];
   const set = storage.setItem;
@@ -242,11 +242,40 @@ test('partial import reports failed records and preserves previous successes', (
     if (values.size >= 1) throw new Error('Quota exhausted');
     set(key, value);
   };
-  const report = store.importBackup(JSON.stringify({ version: 2, teams: records }));
+  const report = await store.importBackup(JSON.stringify({ version: 2, teams: records }));
   assert.equal(report.imported, 1);
   assert.equal(report.failed, 1);
   assert.match(report.errors[0], /Second/);
   assert.deepEqual(store.list().teams.map(record => record.name), ['First']);
+});
+
+test('restore yields between batches and honors intervening library changes', async () => {
+  const { store, storage, values } = setup();
+  const teams = Array.from({ length: 21 }, () => store.create());
+  const members = Array.from({ length: 1025 }, (_, index) => ({ number: index + 1, name: 'é'.repeat(200) }));
+  let remote;
+  let beforeYield;
+  const restoring = createTeamRepository({
+    adapter: createTeamStorage({ getStorage: () => storage }),
+    createId: () => 'restore-copy',
+    async yieldRestore() {
+      if (remote) return;
+      beforeYield = values.size;
+      remote = { ...teams[beforeYield], note: 'Other tab edit' };
+      values.set(TEAM_PREFIX + remote.id, JSON.stringify(remote));
+      for (let index = 0; index < 3; index += 1) {
+        const record = { ...store.create(), members };
+        values.set(TEAM_PREFIX + record.id, JSON.stringify(record));
+      }
+    },
+  });
+  const result = await restoring.importBackup(JSON.stringify({ version: 2, teams }));
+  assert.ok(beforeYield > 0 && beforeYield <= 10);
+  assert.equal(result.imported, beforeYield);
+  assert.equal(result.failed, teams.length - beforeYield);
+  assert.ok(result.errors.every(error => error.includes('library exceeds')));
+  assert.equal(values.get(TEAM_PREFIX + remote.id), JSON.stringify(remote));
+  assert.equal(values.has(TEAM_PREFIX + 'restore-copy'), false);
 });
 
 test('exporting current edits replaces only that record, with a standalone recovery option', () => {
