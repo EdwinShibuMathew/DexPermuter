@@ -214,9 +214,89 @@ test('quota recovery queues a copy even if the bridge already warmed the record'
   const sweep = migrate();
   assert.ok(promote(url(1)));
   recoverQuota();
-  assert.equal(puts, 1);
+  assert.equal(puts, 0);
   assert.deepEqual(values, sentinels);
   start.resolve();
   await sweep;
   await cache.settled();
+  assert.equal(puts, 1);
 });
+
+test('recovery serializes writes independently of memory admission and settlement snapshots', { timeout: 2000 }, async () => {
+  const started = [1, 2, 3].map(() => Promise.withResolvers());
+  const release = [1, 2, 3].map(() => Promise.withResolvers());
+  const writes = [];
+  const { values, storage, cache, recoverQuota } = fixture({
+    extra: [[key(url(1)), entry(time)], [key(url(2)), entry(time - 1)]],
+    limits: { maxEntries: 1 },
+    adapter: {
+      put: async (record, { ifRevision }) => {
+        assert.equal(ifRevision, null);
+        const index = writes.length;
+        writes.push(record.url);
+        started[index].resolve();
+        await release[index].promise;
+        return { status: 'stored' };
+      },
+    },
+  });
+  let settled = false;
+  try {
+    recoverQuota();
+    const snapshot = cache.settled().then(() => { settled = true; });
+    assert.deepEqual(values, sentinels);
+    assert.deepEqual(writes, []);
+    assert.ok(cache.peek(url(1)));
+    assert.equal(cache.peek(url(2)), null);
+
+    await started[0].promise;
+    storage.setItem(key(url(3)), entry(time - 2));
+    recoverQuota();
+    assert.deepEqual(writes, [url(1)]);
+    release[0].resolve();
+
+    await started[1].promise;
+    assert.deepEqual(writes, [url(1), url(2)]);
+    assert.equal(settled, false);
+    release[1].resolve();
+
+    await started[2].promise;
+    await snapshot;
+    assert.deepEqual(writes, [url(1), url(2), url(3)]);
+    assert.deepEqual(values, sentinels);
+  } finally {
+    for (const waiter of release) waiter.resolve();
+    await cache.close();
+  }
+});
+
+for (const outcome of ['closed', 'superseded', 'backend failed']) {
+  test(`recovery skips queued writes when ${outcome}`, { timeout: 2000 }, async () => {
+    const started = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    const writes = [];
+    const { cache, recoverQuota } = fixture({
+      extra: [[key(url(1)), entry()], [key(url(2)), entry()]],
+      adapter: {
+        put: async record => {
+          writes.push(record.url);
+          if (record.url === url(1)) {
+            started.resolve();
+            await release.promise;
+            if (outcome === 'backend failed') throw new DOMException('Unavailable', 'SecurityError');
+          }
+          return { status: 'stored' };
+        },
+        remove: async () => true,
+      },
+    });
+    recoverQuota();
+    await started.promise;
+    if (outcome === 'superseded') await cache.remove(url(2));
+    const completion = outcome === 'closed' ? cache.close() : cache.settled();
+    release.resolve();
+    await completion;
+    assert.deepEqual(writes, [url(1)]);
+    await cache.close();
+  });
+}

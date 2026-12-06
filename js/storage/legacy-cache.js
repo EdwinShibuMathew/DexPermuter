@@ -109,11 +109,7 @@ export function createLegacyCache({
     for (const { key, url } of keys ?? []) {
       const entry = capture('recover', backend, key, url);
       if (!entry) continue;
-      if (entry.record && !cache.stageLegacy(entry.record)) {
-        // A bridge hit may have staged this URL without queuing a transfer.
-        const existing = cache.peek(url);
-        if (existing?.savedAt >= entry.record.savedAt) void cache.migrateLegacy(entry.record);
-      }
+      if (entry.record) cache.stageLegacy(entry.record);
       removeIfUnchanged('recover', backend, key, entry.raw);
     }
   }

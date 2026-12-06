@@ -53,7 +53,7 @@ test('startup keeps the legacy bytes until native transaction completion and pre
   expect(api.calls).toHaveLength(0);
 });
 
-test('team quota retry completes synchronously and the queued transfer commits', async ({ page, api }) => {
+test('team quota retry completes synchronously and all valid candidates reach IndexedDB', async ({ page, api }) => {
   await page.goto('./');
   const result = await page.evaluate(async ({ resource, legacyKey, teamPrefix }) => {
     const { validateResource } = await import('./js/api.js');
@@ -62,11 +62,16 @@ test('team quota retry completes synchronously and the queued transfer commits',
     const { createLegacyCache } = await import('./js/storage/legacy-cache.js');
     const { createTeamStorage } = await import('./js/storage/team-storage.js');
     const savedAt = Date.now();
-    localStorage.setItem(legacyKey, JSON.stringify({ savedAt, data: { name: 'disposable' } }));
+    const resources = [resource, ...Array.from({ length: 11 }, (_, i) =>
+      new URL(`../${i + 2}/`, resource).href)];
+    const prefix = legacyKey.slice(0, -resource.length);
+    for (const [index, url] of resources.entries()) {
+      localStorage.setItem(prefix + url, JSON.stringify({ savedAt: savedAt - index, data: { name: 'disposable' } }));
+    }
     const keep = [[teamPrefix + 'neighbor', 'team bytes'], ['unrelated', 'other bytes'], ['dexpermuter:v2:' + resource, 'future bytes']];
     for (const [key, value] of keep) localStorage.setItem(key, value);
     const adapter = createIndexedDbCache({ validateResource });
-    const cache = createResourceCache({ validateResource, adapter });
+    const cache = createResourceCache({ validateResource, adapter, maxEntries: 1 });
     const { recoverQuota } = createLegacyCache({ validateResource, cache });
     const originalSet = Storage.prototype.setItem;
     let attempts = 0;
@@ -83,20 +88,24 @@ test('team quota retry completes synchronously and the queued transfer commits',
       team.write('draft', 'user bytes', { expectedRevision: team.read('draft').revision });
       const immediately = {
         saved: localStorage.getItem(teamKey),
-        legacy: localStorage.getItem(legacyKey),
+        legacyRemaining: resources.filter(url => localStorage.getItem(prefix + url) !== null).length,
         memory: cache.peek(resource)?.data.name,
         sentinels: keep.every(([key, value]) => localStorage.getItem(key) === value),
       };
       await cache.settled();
-      return { immediately, attempts, persistent: (await adapter.get(resource))?.data.name };
+      const records = await Promise.all(resources.map(url => adapter.get(url)));
+      const followUp = await cache.put({
+        ...records[0], url: new URL('../13/', resource).href, revision: crypto.randomUUID(),
+      });
+      return { immediately, attempts, persisted: records.filter(record => record?.data.name === 'disposable').length, followUp };
     } finally {
       Storage.prototype.setItem = originalSet;
       await cache.close();
     }
   }, { resource, legacyKey, teamPrefix: TEAM_PREFIX });
   expect(result).toEqual({
-    immediately: { saved: 'user bytes', legacy: null, memory: 'disposable', sentinels: true },
-    attempts: 2, persistent: 'disposable',
+    immediately: { saved: 'user bytes', legacyRemaining: 0, memory: 'disposable', sentinels: true },
+    attempts: 2, persisted: 12, followUp: { status: 'stored' },
   });
   expect(api.calls).toHaveLength(0);
 });

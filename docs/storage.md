@@ -63,7 +63,7 @@ diagnostic callback and policy limits; Node tests need no browser installation.
 | `get(url,{signal})` | Async memory/persistent lookup; validate schema, age and payload before admission. Failures become misses; caller cancellation remains `AbortError`. Storage work consumes no network slot. |
 | `put(record,{ifRevision})` | Bounded write/admission returning `{status:'stored'|'memory'|'skipped'}`. `stored` means transaction **complete**, not request success. If specified, `ifRevision:null` means insert only if absent; a string means replace only that revision. Conditions apply consistently in memory and persistence. |
 | `remove(url,{ifRevision})` | Bounded conditional delete; `true` only if deleted. A stale revision or failed delete returns `false`, with sanitized diagnostics for failures. |
-| `stageLegacy(record, {transfer})` | Synchronously admit eligible legacy data without replacing equally fresh or fresher memory. Return whether reusable memory admitted it. Queue a guarded transfer by default. The migration bridge passes `transfer: false`. |
+| `stageLegacy(record, {transfer})` | Synchronously admit eligible legacy data without replacing equally fresh or fresher memory. Return whether reusable memory admitted it. By default, queue a guarded transfer for every valid candidate regardless of memory admission. The migration bridge passes `transfer: false`. |
 | `migrateLegacy(record)` | Confirm a committed or equally fresh or fresher persistent copy. If persistence is unavailable, confirm an equally fresh or fresher reusable memory copy. Return `false` when neither is confirmed. |
 | `retain(urls)` / `release(token)` | Acquire an opaque lease and release idempotently. Active core responses are protected as temporary working data until `getPokemon` completes/aborts, including newly fetched oversized responses. Leases do not extend TTL. |
 | `settled()` | Wait for operations accepted before the call, including queued touches/transfers. Later work does not prolong the snapshot. All waits are bounded. |
@@ -186,9 +186,12 @@ tier's ordinary eviction policy.
 
 The team adapter accepts the service's synchronous recovery hook. On actual team
 quota failure, recovery takes a fresh snapshot, stages eligible entries in bounded
-memory, queues guarded transfers, and removes only owned disposable keys. It can
-remove an entry even when neither cache tier can retain it. The team adapter
-rechecks the expected revision and retries once. A page closing during emergency
+memory, queues guarded transfers, and removes only owned disposable keys.
+Transfers share one asynchronous queue per facade. Each dispatch starts its own
+watchdog and uses the persistent budget independently of memory admission. The
+facade tracks accepted transfers in settlement snapshots. Recovery can remove an
+entry even when neither cache tier can retain it. The team adapter rechecks the
+expected revision and retries once. A page closing during emergency
 transfer can lose disposable cache entries. Other team failures do not trigger
 cleanup. Production keeps both startup migration and team recovery inactive
 until the separately reviewed activation release.

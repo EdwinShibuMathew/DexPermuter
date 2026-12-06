@@ -22,7 +22,7 @@
  * @property {(url: string) => CacheRecord|null} peek Synchronous; no I/O or promises.
  * @property {(url: string, options?: {signal?: AbortSignal}) => Promise<CacheRecord|null>} get
  * @property {(record: CacheRecord, options?: {ifRevision?: string|null}) => Promise<CacheWriteResult>} put
- * @property {(record: CacheRecord, options?: {transfer?: boolean}) => boolean} stageLegacy Synchronously admit reusable legacy data and normally queue transfer.
+ * @property {(record: CacheRecord, options?: {transfer?: boolean}) => boolean} stageLegacy Attempt synchronous memory admission and normally enqueue a serialized transfer independently.
  * @property {(record: CacheRecord) => Promise<boolean>} migrateLegacy Confirm a committed copy or reusable memory fallback before legacy cleanup.
  * @property {(url: string, options?: {ifRevision?: string}) => Promise<boolean>} remove
  * @property {(urls: string[]) => RetentionToken} retain Protect core data until release.

@@ -40,6 +40,7 @@ export function createResourceCache({
   let closed = false;
   let adapterClosePromise;
   let closePromise;
+  let recoveryTail = Promise.resolve();
 
   function report(operation, backend, error) {
     try { onDiagnostic?.(storageDiagnostic(operation, backend, error)); } catch { /* Diagnostics are optional. */ }
@@ -295,20 +296,28 @@ export function createResourceCache({
     const time = now();
     const url = value?.url;
     const record = isCanonicalCacheUrl(url) && prepare(value, url, time);
-    if (!record || record.estimatedBytes > maxBytes || maxEntries === 0 ||
-        (current(url, time)?.savedAt ?? -1) >= record.savedAt) return false;
+    if (!record) return false;
 
-    const admitted = admit(record, time);
-    if (admitted && transfer) {
-      void track(url, async state => {
-        const mutation = ++nextMutation;
-        state.latest = mutation;
-        const stored = await transferLegacy(record, () => !closed && state.latest === mutation);
-        const readAt = now();
-        if (!closed && state.latest === mutation && stored?.savedAt > record.savedAt &&
-            fresh(stored, readAt) && current(url, readAt)?.revision === record.revision) {
-          admit(stored, readAt);
-        }
+    const admitted = record.estimatedBytes <= maxBytes && maxEntries > 0 &&
+      (current(url, time)?.savedAt ?? -1) < record.savedAt && admit(record, time);
+    if (transfer && (admitted || persistent)) {
+      void track(url, state => {
+        if (admitted) state.latest = ++nextMutation;
+        if (!persistent) return Promise.resolve();
+        const revision = state.latest;
+        const isCurrent = () => !closed && state.latest === revision;
+        // Register now for settlement, but start the watchdog only at dispatch.
+        const job = recoveryTail.then(async () => {
+          if (!persistent || !isCurrent() || !fresh(record, now())) return;
+          const stored = await transferLegacy(record, isCurrent);
+          const readAt = now();
+          if (isCurrent() && stored?.savedAt > record.savedAt &&
+              fresh(stored, readAt) && current(url, readAt)?.revision === record.revision) {
+            admit(stored, readAt);
+          }
+        });
+        recoveryTail = job.catch(() => {});
+        return job;
       });
     }
     return admitted;
