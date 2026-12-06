@@ -358,3 +358,106 @@ test('missing or blocked IndexedDB falls back through the facade', async ({ page
     status: 'memory', revision: 'initial-1', event: { operation: 'open', backend: 'indexeddb', category },
   })));
 });
+
+for (const mode of ['timeout', 'cancel', 'quota']) {
+  test(`settles without a delayed native terminal callback (${mode})`, async ({ page }) => {
+    await setup(page);
+    const result = await page.evaluate(async mode => {
+      const { create, record, url, inspect } = cacheTest;
+      const events = [];
+      const cache = create({ phaseTimeoutMs: 100, onDiagnostic: event => events.push(event) });
+      await cache.put(record(1));
+      await cache.put(record(2));
+
+      const terminal = mode === 'quota' ? 'onabort' : 'oncomplete';
+      const original = Object.getOwnPropertyDescriptor(IDBTransaction.prototype, terminal);
+      const eventReady = Promise.withResolvers();
+      const nativePut = IDBObjectStore.prototype.put;
+      let attempts = 0;
+      Object.defineProperty(IDBTransaction.prototype, terminal, {
+        ...original,
+        set(handler) {
+          original.set.call(this, event => eventReady.resolve(() => handler.call(this, event)));
+        },
+      });
+      if (mode === 'quota') {
+        IDBObjectStore.prototype.put = function (value, ...keys) {
+          if (value.revision === 'initial-3' && ++attempts === 1) {
+            throw new DOMException('fault injection', 'QuotaExceededError');
+          }
+          return nativePut.call(this, value, ...keys);
+        };
+      }
+
+      const controller = new AbortController();
+      const operation = mode === 'quota' ? cache.put(record(3)) : cache.get(url(1), { signal: controller.signal });
+      const outcome = operation.then(() => 'success', error => error.category ?? error.name);
+      const beforeRelease = promise => Promise.race([
+        promise,
+        new Promise(resolve => setTimeout(() => resolve('pending'), 600)),
+      ]);
+      try {
+        const release = await eventReady.promise;
+        if (mode === 'cancel') controller.abort();
+        const error = await beforeRelease(outcome);
+        const disabled = error === 'timeout' ? await cache.get(url(1)).catch(error => error.category) : null;
+        const closed = await beforeRelease(cache.close().then(() => true));
+        Object.defineProperty(IDBTransaction.prototype, terminal, original);
+        release();
+        return { error, disabled, closed, afterRelease: await outcome,
+          attempts, events, revisions: (await inspect()).rows.map(row => row.revision) };
+      } finally {
+        Object.defineProperty(IDBTransaction.prototype, terminal, original);
+        IDBObjectStore.prototype.put = nativePut;
+        await cache.close();
+      }
+    }, mode);
+    const expected = mode === 'cancel' ? 'AbortError' : 'timeout';
+    expect(result).toEqual({
+      error: expected, disabled: mode === 'cancel' ? null : 'timeout', closed: true,
+      afterRelease: expected, attempts: mode === 'quota' ? 1 : 0,
+      events: mode === 'cancel' ? [] : [{
+        operation: mode === 'quota' ? 'write' : 'read', backend: 'indexeddb', category: 'timeout',
+      }],
+      revisions: ['initial-1', 'initial-2'],
+    });
+  });
+}
+
+test('quota cleanup preserves other live rows when a second connection supersedes the write', async ({ page }) => {
+  await setup(page);
+  const result = await page.evaluate(async () => {
+    const { create, open, record, inspect } = cacheTest;
+    const cache = create();
+    const target = record(1);
+    await cache.put(target);
+    await cache.put(record(2));
+    const replacement = record(1, { revision: 'external1' });
+    const attempted = record(1, { revision: 'attempted' });
+    const external = await open(1);
+    const nativePut = IDBObjectStore.prototype.put;
+    let attempts = 0;
+    IDBObjectStore.prototype.put = function (value, ...keys) {
+      if (value.revision === attempted.revision) {
+        attempts += 1;
+        const tx = external.transaction('responses', 'readwrite');
+        nativePut.call(tx.objectStore('responses'), replacement);
+        throw new DOMException('fault injection', 'QuotaExceededError');
+      }
+      return nativePut.call(this, value, ...keys);
+    };
+    try {
+      const outcome = await cache.put(attempted, { ifRevision: target.revision });
+      const final = await inspect();
+      return { outcome, attempts, revisions: final.rows.map(row => row.revision), totals: final.totals, bytes: final.bytes };
+    } finally {
+      IDBObjectStore.prototype.put = nativePut;
+      external.close();
+      await cache.close();
+    }
+  });
+  expect(result.outcome.status).toBe('skipped');
+  expect(result.attempts).toBe(1);
+  expect(result.revisions).toEqual(['external1', 'initial-2']);
+  expect(result.totals).toEqual({ entries: 2, estimatedBytes: result.bytes });
+});

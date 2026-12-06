@@ -144,9 +144,11 @@ distinct from physical quota or access failure.
 
 The native adapter keeps operations for one URL in submission order, including quota
 retry. Its end-to-end watchdog counts time queued, opening, and in transactions.
-Quota cleanup preserves the target revision and evicts expired or invalid records
-before reclaiming space from LRU entries. The retry checks the original revision
-condition again.
+Cancellation and timeout attempt rollback and settle independently of late terminal
+events. Quota recovery requires a confirmed transaction abort. Cleanup checks the
+write's freshness and original revision condition before reclaiming space. It
+preserves the target and removes expired or invalid records before evicting live LRU
+entries. The retry checks the original revision condition again.
 
 Error categories: `quota`, `access-blocked`, `unavailable`, `timeout`, `aborted`,
 `version`, `conflict`, `library-full`, `invalid-data`, `unknown`. Only explicit domain

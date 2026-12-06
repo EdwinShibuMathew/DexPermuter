@@ -19,6 +19,10 @@ const skipped = () => ({ status: 'skipped' });
 const abortError = () => new DOMException('The cache operation was canceled.', 'AbortError');
 const storageError = error => new StorageError(classifyStorageError(error));
 
+class QuotaRollback extends StorageError {
+  constructor() { super('quota'); }
+}
+
 function requestResult(request) {
   return new Promise((resolve, reject) => {
     request.onsuccess = () => resolve(request.result);
@@ -193,13 +197,23 @@ export function createIndexedDbCache({
         cause ??= error;
       } catch { /* A completed transaction cannot be rolled back. */ }
     }
-    const cancel = () => abort(signal.reason);
+    let stop;
+    const stopped = new Promise((_, reject) => {
+      stop = error => {
+        abort(error);
+        reject(error);
+      };
+    });
+    const cancel = () => stop(signal.reason);
     signal.addEventListener('abort', cancel, { once: true });
-    const timer = setTimeout(() => abort(new StorageError('timeout')), phaseTimeoutMs);
+    const timer = setTimeout(() => stop(new StorageError('timeout')), phaseTimeoutMs);
     const completion = new Promise((resolve, reject) => {
       tx.oncomplete = resolve;
       tx.onerror = event => { cause ??= event.target.error; };
-      tx.onabort = () => reject(cause ?? tx.error ?? new StorageError('aborted'));
+      tx.onabort = () => {
+        const error = cause ?? tx.error ?? new StorageError('aborted');
+        reject(classifyStorageError(error) === 'quota' ? new QuotaRollback() : error);
+      };
     });
     // Transaction work awaits only requests belonging to this transaction.
     const result = (async () => work(tx))().catch(error => {
@@ -207,12 +221,12 @@ export function createIndexedDbCache({
       abort(error);
       throw error;
     });
+    const outcome = result.then(value => ({ ok: true, value }), error => ({ ok: false, error }));
     try {
-      // Wait for rollback as well as commit before permitting quota recovery.
-      const [, value] = await Promise.allSettled([completion, result]);
-      await completion;
-      if (value.status === 'rejected') throw value.reason;
-      return value.value;
+      // Only a terminal event can confirm commit or qualify an abort for recovery.
+      const settled = await Promise.race([completion.then(() => outcome), stopped]);
+      if (!settled.ok) throw settled.error;
+      return settled.value;
     } finally {
       clearTimeout(timer);
       signal.removeEventListener('abort', cancel);
@@ -289,18 +303,20 @@ export function createIndexedDbCache({
     await scan(store.index(RECENCY).openCursor(IDBKeyRange.lowerBound([time + 1])), remove);
   }
 
-  async function mutate(connection, signal, url, change) {
+  async function mutate(connection, signal, url, change, canChange) {
     const generation = audit;
+    let accounted = false;
     const value = await transaction(connection, 'readwrite', signal, async tx => {
       const store = tx.objectStore(RESPONSES);
       const metadata = tx.objectStore(METADATA);
+      let current = await requestResult(store.get(url));
       const time = now();
+      const checked = current && prepare(current, url, time);
+      if (canChange && !canChange(checked, time)) return false;
       const saved = await requestResult(metadata.get(TOTALS));
       const count = await requestResult(store.count());
-      let current = await requestResult(store.get(url));
-      const checked = current && prepare(current, url, time);
       let totals;
-      if (audited < generation || !saved || saved.entries !== count ||
+      if (canChange || audited < generation || !saved || saved.entries !== count ||
           !Number.isSafeInteger(saved.estimatedBytes) || saved.estimatedBytes < count * 128 ||
           (count === 0 && saved.estimatedBytes !== 0) || saved.estimatedBytes > maxBytes ||
           count > maxEntries || (current && (!checked || checked.estimatedBytes !== current.estimatedBytes))) {
@@ -318,9 +334,10 @@ export function createIndexedDbCache({
       }
       const result = await change(store, totals, time, current);
       metadata.put(totals, TOTALS);
+      accounted = true;
       return result;
     });
-    audited = Math.max(audited, generation);
+    if (accounted) audited = Math.max(audited, generation);
     return value;
   }
 
@@ -347,10 +364,9 @@ export function createIndexedDbCache({
     return true;
   }
 
-  async function reclaim(connection, signal, record) {
+  function reclaim(connection, signal, record, canWrite) {
     // Reconcile and prune again in the separate cleanup transaction.
-    audit += 1;
-    await mutate(connection, signal, record.url, async (store, totals) => {
+    return mutate(connection, signal, record.url, async (store, totals) => {
       let freed = 0;
       await scan(store.index(RECENCY).openCursor(), cursor => {
         if (cursor.primaryKey === record.url) return;
@@ -359,7 +375,8 @@ export function createIndexedDbCache({
         cursor.delete();
         return freed < record.estimatedBytes;
       });
-    });
+      return true;
+    }, canWrite);
   }
 
   async function get(url, { signal } = {}) {
@@ -382,10 +399,11 @@ export function createIndexedDbCache({
     const record = prepare(value, value?.url, now());
     if (!record || record.estimatedBytes > maxBytes || maxEntries === 0) return skipped();
     return enqueue(record.url, 'write', signal, async (connection, activeSignal) => {
+      const canWrite = (previous, time) => isFreshCacheRecord(record, time) &&
+        (ifRevision === undefined || ifRevision === (previous?.revision ?? null)) &&
+        (!previous || previous.savedAt <= record.savedAt);
       const attempt = () => mutate(connection, activeSignal, record.url, async (store, totals, time, previous) => {
-        if (!isFreshCacheRecord(record, time)) return skipped();
-        if (ifRevision !== undefined && ifRevision !== (previous?.revision ?? null)) return skipped();
-        if (previous?.savedAt > record.savedAt) return skipped();
+        if (!canWrite(previous, time)) return skipped();
         let proposed = record;
         if (ifRevision === record.revision) {
           if (record.lastAccessed <= previous.lastAccessed) return { status: 'stored' };
@@ -397,10 +415,10 @@ export function createIndexedDbCache({
       try {
         return await attempt();
       } catch (error) {
-        if (classifyStorageError(error) !== 'quota') throw error;
+        if (!(error instanceof QuotaRollback)) throw error;
         activeSignal.throwIfAborted();
         report('write', error);
-        await reclaim(connection, activeSignal, record);
+        if (!await reclaim(connection, activeSignal, record, canWrite)) return skipped();
         activeSignal.throwIfAborted();
         return attempt();
       }
