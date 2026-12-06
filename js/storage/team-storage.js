@@ -28,7 +28,8 @@ export function createTeamStorage({
     const revision = Object.freeze({});
     const snapshot = { id, raw, revision };
     snapshots.set(revision, snapshot);
-    latest.set(id, snapshot);
+    if (raw === null) latest.delete(id);
+    else latest.set(id, snapshot);
     return revision;
   }
 

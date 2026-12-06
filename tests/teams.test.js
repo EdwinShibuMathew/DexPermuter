@@ -300,13 +300,17 @@ test('revision tokens compare exact bytes and are scoped to a team and adapter',
   const { store, values, storage } = setup();
   const draft = store.create();
   const absent = store.load(draft.id).revision;
-  assert.equal(store.load(draft.id).revision, absent);
+  const secondAbsent = store.load(draft.id).revision;
+  assert.notEqual(secondAbsent, absent);
+  store.assertRevision(draft.id, { expectedRevision: absent });
+  store.assertRevision(draft.id, { expectedRevision: secondAbsent });
   assert.throws(() => store.save(draft), { category: 'conflict' });
   assert.throws(() => store.save(store.create(), { expectedRevision: absent }), { category: 'conflict' });
   const foreign = createTeamStorage({ getStorage: () => storage }).read(draft.id).revision;
   assert.throws(() => store.save(draft, { expectedRevision: foreign }), { category: 'conflict' });
   const saved = store.save(draft, { expectedRevision: absent });
   assert.equal(store.load(draft.id).revision, saved.revision);
+  assert.throws(() => store.save(draft, { expectedRevision: secondAbsent }), { category: 'conflict' });
   const raw = JSON.stringify(saved.record, null, 2);
   values.set(TEAM_PREFIX + draft.id, raw);
   assert.deepEqual(store.load(draft.id).record, saved.record);
@@ -314,6 +318,11 @@ test('revision tokens compare exact bytes and are scoped to a team and adapter',
   store.exportBackup();
   assert.throws(() => store.save(draft, { expectedRevision: saved.revision }), { category: 'conflict' });
   assert.equal(values.get(TEAM_PREFIX + draft.id), raw);
+  const latest = store.load(draft.id).revision;
+  values.delete(TEAM_PREFIX + draft.id);
+  assert.equal(store.load(draft.id).record, null);
+  values.set(TEAM_PREFIX + draft.id, raw);
+  assert.notEqual(store.load(draft.id).revision, latest);
 });
 
 test('blocked storage reads fail distinctly and leave current-team exports usable', () => {

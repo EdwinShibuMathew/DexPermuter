@@ -387,29 +387,50 @@ test('blocked storage on first save retains an exportable draft and allows retry
   expect((await records(page))[0].id).toBe(backup.teams[0].id);
 });
 
-test('blocked library reads prevent a full backup but preserve current-team export', async ({ page }) => {
+test('backup retry replaces export feedback while current-team export preserves autosave errors', async ({ page }) => {
   await page.goto('./');
   await newTeam(page, 'Saved team');
   const original = await downloadBackup(page);
-  await expect(page.locator('#backup-status')).toContainText('Backup downloaded');
+  const backupStatus = page.locator('#backup-status');
+  const teamError = page.locator('#team-error');
+  await expect(backupStatus).toContainText('Backup downloaded');
   await page.evaluate(() => {
     window.__backupUrls = 0;
+    window.__blockStorage = true;
     const createObjectURL = URL.createObjectURL.bind(URL);
+    const getStorage = Object.getOwnPropertyDescriptor(window, 'localStorage').get;
     URL.createObjectURL = blob => {
       window.__backupUrls += 1;
       return createObjectURL(blob);
     };
     Object.defineProperty(window, 'localStorage', {
-      get() { throw new DOMException('Blocked', 'SecurityError'); },
+      get() {
+        if (window.__blockStorage) throw new DOMException('Blocked', 'SecurityError');
+        return getStorage.call(window);
+      },
     });
   });
+  await page.locator('#export-teams').click();
+  await expect(backupStatus).toContainText('Storage access was blocked');
+  await expect(backupStatus).toHaveClass(/error-text/);
+  await expect(teamError).toHaveText('');
+  expect(await page.evaluate(() => window.__backupUrls)).toBe(0);
+
+  await page.evaluate(() => { window.__blockStorage = false; });
+  expect(await downloadBackup(page)).toEqual(original);
+  await expect(backupStatus).toContainText('Backup downloaded');
+  await expect(backupStatus).not.toHaveClass(/error-text/);
+  await expect(teamError).toHaveText('');
+
+  await page.evaluate(() => { window.__blockStorage = true; });
   await page.getByLabel('Team notes', { exact: true }).fill('Pending edit');
   await page.locator('#export-teams').click();
-  await expect(page.locator('#team-error')).toContainText('access was blocked');
-  await expect(page.locator('#backup-status')).toHaveText('');
-  expect(await page.evaluate(() => window.__backupUrls)).toBe(0);
+  await expect(backupStatus).toContainText('Storage access was blocked');
+  await expect(teamError).toContainText('Browser storage access is blocked');
   const current = await downloadBackup(page, '#backup-current');
   expect(current.teams).toEqual([{ ...original.teams[0], note: 'Pending edit' }]);
+  await expect(backupStatus).toContainText('Backup downloaded');
+  await expect(teamError).toContainText('Browser storage access is blocked');
 });
 
 test('other-tab changes pause autosave and preserve both versions through copy and backup', async ({ page, context }) => {

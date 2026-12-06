@@ -36,6 +36,7 @@ export function createTeamWorkspace({ root, onSelectionChange, inspectMember, re
   const noteInput = find('#team-note');
   const notice = find('#team-status');
   const errorMessage = find('#team-error');
+  const backupStatus = find('#backup-status');
   const library = find('#team-list');
   const roster = find('#team-roster');
   const fileInput = find('#team-backup-file');
@@ -48,6 +49,10 @@ export function createTeamWorkspace({ root, onSelectionChange, inspectMember, re
   let noteTimer;
 
   const showError = message => { errorMessage.textContent = message; };
+  function showBackupStatus(message, failed = false) {
+    backupStatus.classList.toggle('error-text', failed);
+    backupStatus.textContent = message;
+  }
   const memberIndex = number => active?.members.findIndex(member => member.number === number) ?? -1;
 
   function resetRoster() {
@@ -285,10 +290,9 @@ export function createTeamWorkspace({ root, onSelectionChange, inspectMember, re
       link.download = onlyCurrent ? 'dexpermuter-current-team.json' : 'dexpermuter-teams.json';
       document.body.append(link); link.click(); link.remove();
       setTimeout(() => URL.revokeObjectURL(url), 1000);
-      find('#backup-status').textContent = 'Backup downloaded. Keep this file to restore your teams in another browser.';
+      showBackupStatus('Backup downloaded. Keep this file to restore your teams in another browser.');
     } catch (error) {
-      find('#backup-status').textContent = '';
-      showError(error.message);
+      showBackupStatus(`Could not download backup. ${error.message}`, true);
     }
   }
 
@@ -341,7 +345,7 @@ export function createTeamWorkspace({ root, onSelectionChange, inspectMember, re
     try {
       if (file.size > MAX_BACKUP_BYTES) throw new Error('Choose a JSON backup no larger than 1 MiB.');
       const report = repository.importBackup(await file.text());
-      find('#backup-status').textContent = `${report.imported} imported · ${report.skipped} skipped · ${report.failed} failed.`;
+      showBackupStatus(`${report.imported} imported · ${report.skipped} skipped · ${report.failed} failed.`);
       if (report.failed) showError(report.errors.join('\n'));
       else if (!dirty && !conflicted) showError('');
       renderLibrary();
