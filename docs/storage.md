@@ -78,7 +78,10 @@ rejected write and rejects its promise for operational failure.
 Legacy transfers first try an insert-only write. After a declined insert, a still
 fresh staged record may replace an older persistent record once, using its observed
 revision, if no local mutation superseded the staging. A fresher persistent copy
-may replace the still-current staged revision in memory.
+may replace the still-current staged revision in memory. A legacy insert waits for
+pending conditional deletes on its URL. A confirmed deletion supersedes the
+transfer, and a revision mismatch leaves it eligible. Recovery defers memory
+admission for a candidate captured during a pending conditional delete.
 
 The adapter treats a `put` whose `ifRevision` equals the record's revision as a
 touch. It may advance recency and update its byte estimate only for that same live

@@ -127,3 +127,57 @@ test('the default page leaves startup migration and team quota recovery inactive
   expect(await page.evaluate(keys => keys.map(key => [key, localStorage.getItem(key)]), values.map(([key]) => key))).toEqual(values);
   expect(api.calls).toHaveLength(0);
 });
+
+test('queued recovery does not recreate a conditionally deleted IndexedDB record', async ({ page, api }) => {
+  await page.goto('./');
+  const result = await page.evaluate(async ({ resource }) => {
+    const { validateResource } = await import('./js/api.js');
+    const { CACHE_TTL_MS } = await import('./js/storage/contracts.js');
+    const { createIndexedDbCache } = await import('./js/storage/indexeddb-cache.js');
+    const { createResourceCache } = await import('./js/storage/resource-cache.js');
+    const now = () => 10_000;
+    const adapter = createIndexedDbCache({ validateResource, now });
+    const row = {
+      url: resource, schemaVersion: 1, revision: 'disk', data: { name: 'before' },
+      savedAt: now(), expiresAt: now() + CACHE_TTL_MS, lastAccessed: now(),
+    };
+    await adapter.put(row);
+    const holdQueue = Promise.withResolvers();
+    const deleteCommitted = Promise.withResolvers();
+    const publishDelete = Promise.withResolvers();
+    let targetPuts = 0;
+    const cache = createResourceCache({ validateResource, now, maxEntries: 0, adapter: {
+      ...adapter,
+      put(value, options) {
+        if (value.url !== resource) return holdQueue.promise;
+        targetPuts += 1;
+        return adapter.put(value, options);
+      },
+      async remove(...args) {
+        const removed = await adapter.remove(...args);
+        deleteCommitted.resolve();
+        await publishDelete.promise;
+        return removed;
+      },
+    } });
+    try {
+      cache.stageLegacy({ ...row, url: new URL('../2/', resource).href, revision: 'blocker' });
+      cache.stageLegacy({ ...row, revision: 'legacy' });
+      const removal = cache.remove(resource, { ifRevision: row.revision });
+      await deleteCommitted.promise;
+      holdQueue.resolve({ status: 'stored' });
+      // Allow the recovery lane to advance while the durable delete is unpublished.
+      await new Promise(resolve => setTimeout(resolve, 0));
+      publishDelete.resolve();
+      const removed = await removal;
+      await cache.settled();
+      return { removed, targetPuts, stored: await adapter.get(resource) };
+    } finally {
+      holdQueue.resolve({ status: 'stored' });
+      publishDelete.resolve();
+      await cache.close();
+    }
+  }, { resource });
+  expect(result).toEqual({ removed: true, targetPuts: 0, stored: null });
+  expect(api.calls).toHaveLength(0);
+});

@@ -499,3 +499,59 @@ test('close is idempotent and bounded, and late reads cannot publish', async () 
   assert.equal(await cache.remove(url(1)), false);
   assert.deepEqual(events, [{ operation: 'close', backend: 'indexeddb', category: 'timeout' }]);
 });
+
+for (const timing of ['queued first', 'staged during delete', 'startup migration']) {
+  for (const matched of [true, false]) {
+    test(`legacy transfer respects a pending conditional delete (${timing}, ${matched ? 'matched' : 'mismatch'})`, { timeout: 2000 }, async () => {
+      const first = Promise.withResolvers();
+      const finishDelete = Promise.withResolvers();
+      let stored = record(2, { revision: 'disk' });
+      const legacy = record(2, { revision: 'legacy', savedAt: 110, lastAccessed: 110, expiresAt: 110 + TTL });
+      const writes = [];
+      const { cache, setTime } = fixture({
+        maxEntries: timing === 'queued first' ? 0 : 1,
+        adapter: adapter({
+          put: async (value, { ifRevision }) => {
+            if (value.url === url(1)) return first.promise;
+            writes.push(ifRevision);
+            if ((stored?.revision ?? null) !== ifRevision) return { status: 'skipped' };
+            stored = value;
+            return { status: 'stored' };
+          },
+          remove: async (_url, { ifRevision }) => {
+            await finishDelete.promise;
+            if (stored?.revision !== ifRevision) return false;
+            stored = null;
+            return true;
+          },
+          get: async () => stored,
+        }),
+      });
+      setTime(120);
+      if (timing === 'queued first') {
+        cache.stageLegacy(record(1));
+        assert.equal(cache.stageLegacy(legacy), false);
+      }
+      const deletion = cache.remove(url(2), { ifRevision: matched ? 'disk' : 'unknown' });
+      if (timing === 'staged during delete') assert.equal(cache.stageLegacy(legacy), false);
+      const migration = timing === 'startup migration' ? cache.migrateLegacy(legacy) : null;
+      try {
+        first.resolve({ status: 'stored' });
+        await new Promise(resolve => setImmediate(resolve));
+        assert.deepEqual(writes, []);
+        assert.equal(cache.peek(url(2)), null);
+        finishDelete.resolve();
+        assert.equal(await deletion, matched);
+        if (migration) assert.equal(await migration, !matched);
+        await cache.settled();
+        assert.deepEqual(writes, matched ? [] : [null, 'disk']);
+        assert.equal(stored?.revision, matched ? undefined : 'legacy');
+        assert.equal(cache.peek(url(2))?.revision, !matched && timing === 'staged during delete' ? 'legacy' : undefined);
+      } finally {
+        first.resolve({ status: 'stored' });
+        finishDelete.resolve();
+        await cache.close();
+      }
+    });
+  }
+}
