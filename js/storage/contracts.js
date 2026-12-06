@@ -109,13 +109,16 @@ const LEGACY_CACHE_PREFIX = 'dexpermuter:v1:';
 export function legacyCacheUrl(key) {
   if (typeof key !== 'string' || !key.startsWith(LEGACY_CACHE_PREFIX)) return null;
   const suffix = key.slice(LEGACY_CACHE_PREFIX.length);
+  return isCanonicalCacheUrl(suffix) ? suffix : null;
+}
+
+export function isCanonicalCacheUrl(value) {
+  if (typeof value !== 'string') return false;
   try {
-    const url = new URL(suffix);
-    url.hash = '';
-    if (url.origin !== 'https://pokeapi.co' || url.username || url.password ||
-        !url.pathname.startsWith('/api/v2/') || url.href !== suffix) return null;
-    return url.href;
-  } catch { return null; }
+    const url = new URL(value);
+    return url.origin === 'https://pokeapi.co' && !url.username && !url.password &&
+      url.pathname.startsWith('/api/v2/') && url.href === value && !value.includes('#');
+  } catch { return false; }
 }
 
 /** Application accounting estimate, not browser disk or JavaScript heap usage. */

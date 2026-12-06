@@ -67,6 +67,18 @@ diagnostic callback and policy limits; Node tests need no browser installation.
 | `settled()` | Wait for operations accepted before the call, including queued touches/transfers. Later work does not prolong the snapshot. All waits are bounded. |
 | `close()` | Stop accepting work, release leases/listeners, bound settlement and close adapters. Repeated calls are harmless; later peeks/gets miss, writes skip, removes return false. Late opens must be closed. |
 
+Ordinary response writes publish to memory synchronously. A conditional mutation
+checks any known live memory revision and, while persistence is healthy, publishes
+the change to memory only after the adapter confirms it. A backend failure falls
+back to checking the current memory revision. An adapter returns `skipped` for a
+rejected write and rejects its promise for operational failure.
+
+The adapter treats a `put` whose `ifRevision` equals the record's revision as a
+touch. It may advance recency and update its byte estimate only for that same live
+revision. It preserves the payload and expiry and never inserts an absent record.
+Backend operations for the same URL must observe submission order. A facade
+`peek` updates memory recency only; a hot `get` can submit a conditional touch.
+
 Register/join request consumers **before** asynchronous cache reads. Enqueue a
 network request only while its pending-entry identity is current and consumers
 remain. Preserve synchronous warm-core subscription and keep body-read slots and

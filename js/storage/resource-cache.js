@@ -1,0 +1,355 @@
+import { estimateRecordBytes, isCanonicalCacheUrl } from './contracts.js';
+import { StorageError, storageDiagnostic } from './errors.js';
+
+/** @import { CacheRecord, CacheWriteResult, DiagnosticCallback, PersistentCacheAdapter, ResourceCache, StorageOperation } from './contracts.js' */
+
+const TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const MEMORY_BYTES = 8 * 1024 * 1024;
+const MEMORY_ENTRIES = 256;
+const OPERATION_TIMEOUT_MS = 1000;
+
+const objectRecord = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+const validRevision = value => typeof value === 'string' && value.length > 0;
+const abortError = () => new DOMException('The cache lookup was canceled.', 'AbortError');
+
+/**
+ * @param {object} options
+ * @param {(url: string, data: object) => void | boolean} options.validateResource
+ * @param {() => number} [options.now]
+ * @param {PersistentCacheAdapter} [options.adapter]
+ * @param {DiagnosticCallback} [options.onDiagnostic]
+ * @param {number} [options.maxBytes]
+ * @param {number} [options.maxEntries]
+ * @param {number} [options.operationTimeoutMs]
+ * @returns {ResourceCache}
+ */
+export function createResourceCache({
+  validateResource,
+  now = Date.now,
+  adapter,
+  onDiagnostic,
+  maxBytes = MEMORY_BYTES,
+  maxEntries = MEMORY_ENTRIES,
+  operationTimeoutMs = OPERATION_TIMEOUT_MS,
+}) {
+  const memory = new Map();
+  const retained = new Map();
+  let leases = new WeakMap();
+  const pending = new Set();
+  const mutations = new Map();
+  let bytes = 0;
+  let nextMutation = 0;
+  let persistent = adapter;
+  let closed = false;
+  let adapterClosePromise;
+  let closePromise;
+
+  function report(operation, backend, error) {
+    try { onDiagnostic?.(storageDiagnostic(operation, backend, error)); } catch { /* Diagnostics are optional. */ }
+  }
+
+  function fresh(record, time) {
+    return record.savedAt <= time && record.lastAccessed <= time && time < record.expiresAt;
+  }
+
+  /** @returns {CacheRecord|null} */
+  function prepare(value, url, time) {
+    try {
+      if (!objectRecord(value)) return null;
+      const { data, schemaVersion, revision, savedAt, expiresAt, lastAccessed } = value;
+      if (value.url !== url || schemaVersion !== 1 || !validRevision(revision) ||
+          !Number.isSafeInteger(savedAt) || savedAt < 0 ||
+          !Number.isSafeInteger(expiresAt) || expiresAt !== savedAt + TTL_MS ||
+          !Number.isSafeInteger(lastAccessed) || lastAccessed < savedAt ||
+          !fresh({ savedAt, expiresAt, lastAccessed }, time) || !objectRecord(data) ||
+          validateResource(url, data) === false) return null;
+      const record = { url, data, schemaVersion, revision, savedAt, expiresAt, lastAccessed };
+      return { ...record, estimatedBytes: estimateRecordBytes(record) };
+    } catch {
+      return null;
+    }
+  }
+
+  function forget(url) {
+    const record = memory.get(url);
+    if (!record) return false;
+    bytes -= record.estimatedBytes;
+    return memory.delete(url);
+  }
+
+  function trim() {
+    while (memory.size > maxEntries || bytes > maxBytes) {
+      let oldest;
+      for (const record of memory.values()) {
+        if (!oldest || record.lastAccessed < oldest.lastAccessed ||
+            (record.lastAccessed === oldest.lastAccessed && record.url < oldest.url)) oldest = record;
+      }
+      forget(oldest.url);
+    }
+  }
+
+  function admit(record, time) {
+    const { url, estimatedBytes } = record;
+    forget(url);
+    const lease = retained.get(url);
+    if (lease) lease.record = record;
+    if (estimatedBytes > maxBytes || maxEntries === 0) return false;
+    for (const [key, existing] of memory) {
+      if (!fresh(existing, time)) forget(key);
+    }
+    memory.set(url, record);
+    bytes += estimatedBytes;
+    trim();
+    return memory.has(url);
+  }
+
+  function current(url, time) {
+    const reusable = memory.get(url);
+    if (reusable && !fresh(reusable, time)) forget(url);
+    const lease = retained.get(url);
+    if (lease?.record && !fresh(lease.record, time)) lease.record = null;
+    return memory.get(url) ?? lease?.record ?? null;
+  }
+
+  function accessed(record, time) {
+    if (record.lastAccessed === time) return record;
+    // Only the serialized integer changes. Keep hot reads independent of payload size.
+    const delta = String(time).length - String(record.lastAccessed).length;
+    return { ...record, lastAccessed: time, estimatedBytes: record.estimatedBytes + delta };
+  }
+
+  function peek(url) {
+    if (closed) return null;
+    const time = now();
+    const record = current(url, time);
+    if (!record) return null;
+    const updated = accessed(record, time);
+    if (updated === record) return record;
+    const lease = retained.get(url);
+    if (lease) lease.record = updated;
+    if (memory.has(url)) {
+      bytes += updated.estimatedBytes - record.estimatedBytes;
+      memory.set(url, updated);
+      trim();
+    }
+    return updated;
+  }
+
+  function track(url, perform) {
+    const state = mutations.get(url) ?? { latest: 0, pending: 0 };
+    mutations.set(url, state);
+    state.pending += 1;
+    const operation = perform(state).finally(() => {
+      if (--state.pending === 0) mutations.delete(url);
+      pending.delete(operation);
+    });
+    pending.add(operation);
+    return operation;
+  }
+
+  function bounded(perform, signal) {
+    const controller = new AbortController();
+    let timer;
+    let cancel;
+    const stopped = new Promise((_, reject) => {
+      cancel = () => {
+        reject(abortError());
+        controller.abort();
+      };
+      signal?.addEventListener('abort', cancel, { once: true });
+      timer = setTimeout(() => {
+        reject(new StorageError('timeout'));
+        controller.abort();
+      }, operationTimeoutMs);
+    });
+    const work = (async () => {
+      if (signal?.aborted) throw abortError();
+      return perform(controller.signal);
+    })();
+    if (signal?.aborted) cancel();
+    return Promise.race([stopped, work]).finally(() => {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', cancel);
+    });
+  }
+
+  /** @param {StorageOperation} operation */
+  async function run(operation, perform, signal) {
+    if (signal?.aborted) throw abortError();
+    const backend = persistent;
+    if (!backend) return undefined;
+    try {
+      return await bounded(activeSignal => {
+        if (persistent !== backend) return undefined;
+        return perform(backend, activeSignal);
+      }, signal);
+    } catch (error) {
+      if (signal?.aborted) throw abortError();
+      if (persistent === backend) {
+        persistent = undefined;
+        void closeAdapter();
+        report(operation, 'indexeddb', error);
+      }
+      return undefined;
+    }
+  }
+
+  async function get(url, { signal } = {}) {
+    if (signal?.aborted) throw abortError();
+    if (closed || !isCanonicalCacheUrl(url)) return null;
+    const hot = peek(url);
+    if (hot) {
+      if (persistent) {
+        // This is a touch of the same revision. A stale hit must never reinsert it.
+        void track(url, () => run('write', backend => backend.put(hot, { ifRevision: hot.revision })));
+      }
+      return hot;
+    }
+    if (!persistent) return null;
+    return track(url, async state => {
+      const revision = state.latest;
+      const value = await run('read', (backend, activeSignal) => backend.get(url, { signal: activeSignal }), signal);
+      if (signal?.aborted) throw abortError();
+      if (closed) return null;
+      if (state.latest !== revision) return peek(url);
+      if (value == null || !persistent) return peek(url);
+      const time = now();
+      const record = prepare(value, url, time);
+      if (!record) {
+        report('read', 'indexeddb', new StorageError('invalid-data'));
+        if (value.url === url && validRevision(value.revision)) {
+          await run('remove', backend => backend.remove(url, { ifRevision: value.revision }), signal);
+        }
+        if (signal?.aborted) throw abortError();
+        return peek(url);
+      }
+      // A concurrent warm access may already have populated memory while this read ran.
+      const existing = peek(url);
+      if (existing) return existing;
+      const updated = accessed(record, time);
+      admit(updated, time);
+      return updated;
+    });
+  }
+
+  function matches(record, condition) {
+    return condition === undefined || (record?.revision ?? null) === condition;
+  }
+
+  /** @returns {Promise<CacheWriteResult>} */
+  async function put(value, { ifRevision } = {}) {
+    if (closed) return { status: 'skipped' };
+    const time = now();
+    const url = value?.url;
+    const record = isCanonicalCacheUrl(url) && prepare(value, url, time);
+    if (!record) {
+      report('write', 'memory', new StorageError('invalid-data'));
+      return { status: 'skipped' };
+    }
+    const previous = current(url, time);
+    if (previous && !matches(previous, ifRevision)) return { status: 'skipped' };
+    return track(url, async state => {
+      const mutation = ++nextMutation;
+      let admitted = false;
+      const publish = () => {
+        const acceptedAt = now();
+        if (closed || state.latest > mutation || !fresh(record, acceptedAt)) return;
+        state.latest = mutation;
+        admitted = admit(record, acceptedAt);
+      };
+
+      if (ifRevision === undefined) publish();
+      if (!persistent) {
+        if (ifRevision !== undefined && matches(previous, ifRevision)) publish();
+        return { status: admitted ? 'memory' : 'skipped' };
+      }
+      const result = await run('write', backend => backend.put(record, { ifRevision }));
+      if (result?.status === 'stored' || (result === undefined && matches(current(url, now()), ifRevision))) {
+        if (ifRevision !== undefined) publish();
+      }
+      return { status: result?.status === 'stored' ? 'stored' : admitted ? 'memory' : 'skipped' };
+    });
+  }
+
+  async function remove(url, { ifRevision } = {}) {
+    if (closed || !isCanonicalCacheUrl(url)) return false;
+    const previous = current(url, now());
+    if (previous && !matches(previous, ifRevision)) return false;
+    return track(url, async state => {
+      const mutation = ++nextMutation;
+      let deleted = false;
+      const discard = () => {
+        if (closed || state.latest > mutation) return;
+        state.latest = mutation;
+        deleted = forget(url);
+        const lease = retained.get(url);
+        if (lease?.record) {
+          lease.record = null;
+          deleted = true;
+        }
+      };
+      if (ifRevision === undefined) discard();
+      if (!persistent) {
+        if (ifRevision !== undefined && matches(previous, ifRevision)) discard();
+        return deleted;
+      }
+      const result = await run('remove', backend => backend.remove(url, { ifRevision }));
+      if (ifRevision !== undefined &&
+          (result === true || (result === undefined && matches(current(url, now()), ifRevision)))) discard();
+      return result === true || deleted;
+    });
+  }
+
+  function retain(urls) {
+    const token = {};
+    if (closed) return token;
+    const keys = new Set(urls.filter(isCanonicalCacheUrl));
+    const time = now();
+    leases.set(token, keys);
+    for (const url of keys) {
+      const lease = retained.get(url) ?? { count: 0, record: current(url, time) };
+      lease.count += 1;
+      retained.set(url, lease);
+    }
+    return token;
+  }
+
+  function release(token) {
+    const keys = leases.get(token);
+    if (!keys || closed) return;
+    leases.delete(token);
+    for (const url of keys) {
+      const lease = retained.get(url);
+      if (--lease.count === 0) retained.delete(url);
+    }
+  }
+
+  async function settled() {
+    if (closePromise) return closePromise;
+    const snapshot = [...pending];
+    if (persistent) snapshot.push(run('cleanup', backend => backend.settled()));
+    if (adapterClosePromise) snapshot.push(adapterClosePromise);
+    await Promise.allSettled(snapshot);
+  }
+
+  function closeAdapter() {
+    if (adapter && !adapterClosePromise) {
+      adapterClosePromise = bounded(() => adapter.close()).catch(error => report('close', 'indexeddb', error));
+    }
+    return adapterClosePromise;
+  }
+
+  function close() {
+    if (closePromise) return closePromise;
+    closed = true;
+    persistent = undefined;
+    memory.clear();
+    retained.clear();
+    leases = new WeakMap();
+    bytes = 0;
+    closePromise = Promise.allSettled([...pending]).then(closeAdapter);
+    return closePromise;
+  }
+
+  return { peek, get, put, remove, retain, release, settled, close };
+}

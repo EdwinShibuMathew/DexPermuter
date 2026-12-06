@@ -1,0 +1,328 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createResourceCache } from '../js/storage/resource-cache.js';
+import { estimateRecordBytes } from '../js/storage/contracts.js';
+
+const TTL = 604800000;
+const url = id => `https://pokeapi.co/api/v2/pokemon/${id}/`;
+
+function record(id, overrides = {}) {
+  const value = {
+    url: url(id), data: { name: 'pokémon' }, schemaVersion: 1, revision: `initial-${id}`,
+    savedAt: 100, expiresAt: 100 + TTL, lastAccessed: 100, ...overrides,
+  };
+  return { ...value, estimatedBytes: estimateRecordBytes(value) };
+}
+
+function fixture(options = {}) {
+  let time = 100;
+  const cache = createResourceCache({
+    now: () => time,
+    validateResource: (_, data) => typeof data.name === 'string',
+    ...options,
+  });
+  return { cache, setTime: value => { time = value; } };
+}
+
+function adapter(overrides = {}) {
+  return {
+    get: async () => null,
+    put: async () => ({ status: 'stored' }),
+    remove: async () => false,
+    settled: async () => {},
+    close: async () => {},
+    ...overrides,
+  };
+}
+
+test('reads respect the exact TTL and a clock rollback without extending expiry', async () => {
+  const { cache, setTime } = fixture();
+  await cache.put(record(1));
+  setTime(100 + TTL - 1);
+  assert.equal(cache.peek(url(1)).lastAccessed, 100 + TTL - 1);
+  assert.equal(cache.peek(url(1)).expiresAt, 100 + TTL);
+  setTime(100 + TTL);
+  assert.equal(cache.peek(url(1)), null);
+
+  setTime(100);
+  await cache.put(record(2));
+  setTime(99);
+  assert.equal(cache.peek(url(2)), null);
+  assert.deepEqual(await cache.put(record(3)), { status: 'skipped' });
+});
+
+test('rejects invalid URLs, schema, times, revisions and payloads before admission', async () => {
+  const events = [];
+  const { cache } = fixture({ onDiagnostic: event => events.push(event) });
+  for (const invalid of [
+    { url: url(1) + '#' }, { url: 'https://other.invalid/api/v2/pokemon/1/' },
+    { schemaVersion: 2 }, { savedAt: 101 }, { expiresAt: 100 + TTL + 1 },
+    { revision: '' }, { lastAccessed: 101 }, { data: { name: 1 } }, { data: [] },
+  ]) {
+    assert.deepEqual(await cache.put(record(1, invalid)), { status: 'skipped' });
+  }
+  assert.equal(cache.peek(url(1)), null);
+  assert.ok(events.every(event => event.category === 'invalid-data' && event.backend === 'memory'));
+});
+
+test('recomputes UTF-8 bytes and subtracts replacement size before capacity eviction', async () => {
+  const large = record(1, { data: { name: '⚡'.repeat(130) } });
+  const small = record(2);
+  const added = record(3);
+  const { cache } = fixture({ maxBytes: large.estimatedBytes + small.estimatedBytes });
+  await cache.put({ ...large, estimatedBytes: 1 });
+  await cache.put(small);
+  assert.equal(cache.peek(url(1)).estimatedBytes, large.estimatedBytes);
+  await cache.put(record(1, { revision: 'replacement' }));
+  await cache.put(added);
+  assert.equal(cache.peek(url(1)).revision, 'replacement');
+  assert.ok(cache.peek(url(2)));
+  assert.ok(cache.peek(url(3)));
+});
+
+test('prunes expired records first, then evicts by recency and URL on ties', async () => {
+  const { cache, setTime } = fixture({ maxEntries: 2 });
+  await cache.put(record(2));
+  await cache.put(record(1));
+  await cache.put(record(3));
+  assert.equal(cache.peek(url(1)), null);
+
+  setTime(101);
+  assert.ok(cache.peek(url(2)));
+  await cache.put(record(4, { lastAccessed: 101 }));
+  assert.equal(cache.peek(url(3)), null);
+
+  setTime(100 + TTL);
+  await cache.put(record(5, { savedAt: 100 + TTL, expiresAt: 100 + 2 * TTL, lastAccessed: 100 + TTL }));
+  assert.equal(cache.peek(url(2)), null);
+  assert.ok(cache.peek(url(5)));
+});
+
+test('default reusable memory enforces both its entry and byte limits', async () => {
+  const { cache } = fixture();
+  for (let id = 1000; id <= 1256; id += 1) await cache.put(record(id));
+  assert.equal(cache.peek(url(1000)), null);
+  assert.ok(cache.peek(url(1001)));
+  const oversized = record(2, { data: { name: 'x'.repeat(8 * 1024 * 1024) } });
+  assert.deepEqual(await cache.put(oversized), { status: 'skipped' });
+  assert.equal(cache.peek(url(2)), null);
+});
+
+test('overlapping leases keep evicted and newly fetched oversized data until final release', async () => {
+  const { cache } = fixture({ maxEntries: 1, maxBytes: 500 });
+  await cache.put(record(1));
+  const first = cache.retain([url(1), url(2), url(2)]);
+  const second = cache.retain([url(2)]);
+  await cache.put(record(3));
+  const oversized = record(2, { data: { name: 'a'.repeat(600) } });
+  assert.deepEqual(await cache.put(oversized), { status: 'skipped' });
+  assert.ok(cache.peek(url(1)));
+  assert.equal(cache.peek(url(2)).data.name, oversized.data.name);
+  assert.ok(cache.peek(url(3)));
+  cache.release(first);
+  cache.release(first);
+  cache.release({});
+  assert.equal(cache.peek(url(1)), null);
+  assert.ok(cache.peek(url(2)));
+  cache.release(second);
+  assert.equal(cache.peek(url(2)), null);
+  assert.ok(cache.peek(url(3)));
+});
+
+test('retention cannot extend freshness and a persistent hit can exceed memory capacity', async () => {
+  const value = record(1);
+  const { cache, setTime } = fixture({ maxBytes: 0, adapter: adapter({ get: async () => value }) });
+  assert.equal((await cache.get(value.url)).revision, value.revision);
+  assert.equal(cache.peek(value.url), null);
+  const lease = cache.retain([value.url]);
+  await cache.get(value.url);
+  assert.ok(cache.peek(value.url));
+  setTime(100 + TTL);
+  assert.equal(cache.peek(value.url), null);
+  cache.release(lease);
+});
+
+test('publishes ordinary writes synchronously and reports stored only on commit', async () => {
+  const commit = Promise.withResolvers();
+  const values = [];
+  const { cache } = fixture({ adapter: adapter({ put: value => {
+    values.push(value);
+    return commit.promise;
+  } }) });
+  const write = cache.put(record(1));
+  assert.equal(cache.peek(url(1)).revision, 'initial-1');
+  assert.equal(values[0].revision, 'initial-1');
+  let completed = false;
+  void write.then(() => { completed = true; });
+  await Promise.resolve();
+  assert.equal(completed, false);
+  commit.resolve({ status: 'stored' });
+  assert.deepEqual(await write, { status: 'stored' });
+});
+
+test('conditional mutations honor local revisions and an adapter verdict', async () => {
+  const commit = Promise.withResolvers();
+  const calls = [];
+  const { cache } = fixture({ adapter: adapter({
+    put: (value, { ifRevision }) => {
+      calls.push(ifRevision);
+      return value.revision === 'replacement' ? commit.promise : Promise.resolve({ status: 'stored' });
+    },
+    remove: async (_, { ifRevision }) => ifRevision === 'replacement',
+  }) });
+  await cache.put(record(1), { ifRevision: null });
+  assert.deepEqual(await cache.put(record(1), { ifRevision: null }), { status: 'skipped' });
+  assert.equal(await cache.remove(url(1), { ifRevision: 'stale' }), false);
+  const replacement = cache.put(record(1, { revision: 'replacement' }), { ifRevision: 'initial-1' });
+  assert.equal(cache.peek(url(1)).revision, 'initial-1');
+  commit.resolve({ status: 'stored' });
+  assert.deepEqual(await replacement, { status: 'stored' });
+  assert.deepEqual(calls, [null, 'initial-1']);
+  assert.ok(await cache.remove(url(1), { ifRevision: 'replacement' }));
+  assert.equal(cache.peek(url(1)), null);
+});
+
+test('backend rejection of a cold conditional insert does not publish stale memory', async () => {
+  const { cache } = fixture({ adapter: adapter({ put: async () => ({ status: 'skipped' }) }) });
+  assert.deepEqual(await cache.put(record(1), { ifRevision: null }), { status: 'skipped' });
+  assert.equal(cache.peek(url(1)), null);
+});
+
+test('a late conditional commit cannot replace newer memory', async () => {
+  const commit = Promise.withResolvers();
+  const { cache } = fixture({ adapter: adapter({
+    put: (_, { ifRevision }) => ifRevision === null ? commit.promise : Promise.resolve({ status: 'stored' }),
+  }) });
+  const older = cache.put(record(1), { ifRevision: null });
+  await cache.put(record(1, { revision: 'newer' }));
+  commit.resolve({ status: 'stored' });
+  assert.deepEqual(await older, { status: 'stored' });
+  assert.equal(cache.peek(url(1)).revision, 'newer');
+});
+
+test('a failed conditional backend write falls back to the current memory revision', async () => {
+  let writes = 0;
+  const events = [];
+  const { cache } = fixture({
+    onDiagnostic: event => events.push(event),
+    adapter: adapter({ put: async (_, { ifRevision }) => {
+      writes += 1;
+      if (ifRevision !== undefined) throw new DOMException('private text', 'SecurityError');
+      return { status: 'stored' };
+    } }),
+  });
+  await cache.put(record(1));
+  const options = { ifRevision: 'initial-1' };
+  assert.deepEqual(await cache.put(record(1, { revision: 'replacement' }), options), { status: 'memory' });
+  assert.deepEqual(await cache.put(record(1), options), { status: 'skipped' });
+  assert.equal(writes, 2);
+  assert.equal(cache.peek(url(1)).revision, 'replacement');
+  assert.deepEqual(events, [{ operation: 'write', backend: 'indexeddb', category: 'access-blocked' }]);
+});
+
+test('a late read cannot overwrite a response or repopulate a removed URL', async () => {
+  const reads = [Promise.withResolvers(), Promise.withResolvers()];
+  const { cache } = fixture({ adapter: adapter({ get: url => reads[url.includes('/1/') ? 0 : 1].promise }) });
+  const first = cache.get(url(1));
+  const second = cache.get(url(2));
+  await cache.put(record(1, { revision: 'new' }));
+  await cache.remove(url(2));
+  reads[0].resolve(record(1));
+  reads[1].resolve(record(2));
+  assert.equal((await first).revision, 'new');
+  assert.equal(await second, null);
+  assert.equal(cache.peek(url(2)), null);
+});
+
+test('malformed hits miss and cleanup uses the read revision', async () => {
+  const removals = [];
+  const { cache } = fixture({ adapter: adapter({
+    get: async () => record(1, { data: { name: null } }),
+    remove: async (...args) => { removals.push(args); return true; },
+  }) });
+  assert.equal(await cache.get(url(1)), null);
+  assert.deepEqual(removals, [[url(1), { ifRevision: 'initial-1' }]]);
+});
+
+test('caller cancellation rejects as AbortError without disabling persistence or admitting a late result', async () => {
+  const read = Promise.withResolvers();
+  let activeSignal;
+  const { cache } = fixture({ adapter: adapter({ get: (key, { signal }) => {
+    activeSignal = signal;
+    return key === url(1) ? read.promise : Promise.resolve(record(2));
+  } }) });
+  const caller = new AbortController();
+  const result = cache.get(url(1), { signal: caller.signal });
+  caller.abort(new Error('private reason'));
+  await assert.rejects(result, { name: 'AbortError' });
+  assert.ok(activeSignal.aborted);
+  read.resolve(record(1));
+  await cache.settled();
+  assert.equal(cache.peek(url(1)), null);
+  assert.equal((await cache.get(url(2))).revision, 'initial-2');
+  await assert.rejects(cache.get(url(2), { signal: caller.signal }), { name: 'AbortError' });
+});
+
+test('a stalled backend drops to memory and emits only sanitized diagnostics', async () => {
+  const events = [];
+  let writes = 0;
+  let closes = 0;
+  const { cache } = fixture({
+    operationTimeoutMs: 20,
+    onDiagnostic: event => { events.push(event); throw new Error('ignored'); },
+    adapter: adapter({
+      put: () => { writes += 1; return new Promise(() => {}); },
+      close: async () => { closes += 1; },
+    }),
+  });
+  assert.deepEqual(await cache.put(record(1)), { status: 'memory' });
+  assert.deepEqual(await cache.put(record(2)), { status: 'memory' });
+  assert.equal(writes, 1);
+  assert.deepEqual(events, [{ operation: 'write', backend: 'indexeddb', category: 'timeout' }]);
+  assert.ok(cache.peek(url(1)));
+  await cache.close();
+  assert.equal(closes, 1);
+});
+
+test('settled includes warm touches and takes a snapshot before later writes', async () => {
+  const touch = Promise.withResolvers();
+  const later = Promise.withResolvers();
+  const { cache } = fixture({ adapter: adapter({ put: (value, { ifRevision }) => {
+    if (ifRevision === value.revision) return touch.promise;
+    if (value.url === url(2)) return later.promise;
+    return Promise.resolve({ status: 'stored' });
+  } }) });
+  await cache.put(record(1));
+  await cache.get(url(1));
+  const snapshot = cache.settled();
+  const second = cache.put(record(2));
+  let settled = false;
+  void snapshot.then(() => { settled = true; });
+  await Promise.resolve();
+  assert.equal(settled, false);
+  touch.resolve({ status: 'stored' });
+  await snapshot;
+  later.resolve({ status: 'stored' });
+  await second;
+});
+
+test('close is idempotent and bounded, and late reads cannot publish', async () => {
+  const read = Promise.withResolvers();
+  const events = [];
+  const { cache } = fixture({
+    operationTimeoutMs: 20,
+    onDiagnostic: event => events.push(event),
+    adapter: adapter({ get: () => read.promise, close: () => new Promise(() => {}) }),
+  });
+  const result = cache.get(url(1));
+  const closing = cache.close();
+  assert.equal(closing, cache.close());
+  read.resolve(record(1));
+  assert.equal(await result, null);
+  await closing;
+  assert.equal(cache.peek(url(1)), null);
+  assert.equal(await cache.get(url(1)), null);
+  assert.deepEqual(await cache.put(record(1)), { status: 'skipped' });
+  assert.equal(await cache.remove(url(1)), false);
+  assert.deepEqual(events, [{ operation: 'close', backend: 'indexeddb', category: 'timeout' }]);
+});
