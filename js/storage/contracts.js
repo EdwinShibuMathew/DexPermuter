@@ -22,6 +22,7 @@
  * @property {(url: string) => CacheRecord|null} peek Synchronous; no I/O or promises.
  * @property {(url: string, options?: {signal?: AbortSignal}) => Promise<CacheRecord|null>} get
  * @property {(record: CacheRecord, options?: {ifRevision?: string|null}) => Promise<CacheWriteResult>} put
+ * @property {(record: CacheRecord) => boolean} stageLegacy Synchronously admit reusable legacy data and queue a revision-guarded transfer.
  * @property {(url: string, options?: {ifRevision?: string}) => Promise<boolean>} remove
  * @property {(urls: string[]) => RetentionToken} retain Protect core data until release.
  * @property {(token: RetentionToken) => void} release Idempotent; unknown tokens ignored.
@@ -30,8 +31,8 @@
  *
  * @typedef {Object} PersistentCacheAdapter
  * @property {(url: string, options?: {signal?: AbortSignal}) => Promise<CacheRecord|null>} get
- * @property {(record: CacheRecord, options?: {ifRevision?: string|null}) => Promise<CacheWriteResult>} put
- * @property {(url: string, options?: {ifRevision?: string}) => Promise<boolean>} remove
+ * @property {(record: CacheRecord, options?: {ifRevision?: string|null, signal?: AbortSignal}) => Promise<CacheWriteResult>} put
+ * @property {(url: string, options?: {ifRevision?: string, signal?: AbortSignal}) => Promise<boolean>} remove
  * @property {() => Promise<void>} settled
  * @property {() => Promise<void>} close Includes late-open cleanup and versionchange handling.
  *
@@ -109,13 +110,16 @@ const LEGACY_CACHE_PREFIX = 'dexpermuter:v1:';
 export function legacyCacheUrl(key) {
   if (typeof key !== 'string' || !key.startsWith(LEGACY_CACHE_PREFIX)) return null;
   const suffix = key.slice(LEGACY_CACHE_PREFIX.length);
+  return isCanonicalCacheUrl(suffix) ? suffix : null;
+}
+
+export function isCanonicalCacheUrl(value) {
+  if (typeof value !== 'string') return false;
   try {
-    const url = new URL(suffix);
-    url.hash = '';
-    if (url.origin !== 'https://pokeapi.co' || url.username || url.password ||
-        !url.pathname.startsWith('/api/v2/') || url.href !== suffix) return null;
-    return url.href;
-  } catch { return null; }
+    const url = new URL(value);
+    return url.origin === 'https://pokeapi.co' && !url.username && !url.password &&
+      url.pathname.startsWith('/api/v2/') && url.href === value && !value.includes('#');
+  } catch { return false; }
 }
 
 /** Application accounting estimate, not browser disk or JavaScript heap usage. */
