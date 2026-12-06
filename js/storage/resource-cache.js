@@ -1,15 +1,12 @@
-import { estimateRecordBytes, isCanonicalCacheUrl } from './contracts.js';
+import { isCanonicalCacheUrl, isFreshCacheRecord as fresh, prepareCacheRecord, validRevision } from './contracts.js';
 import { StorageError, storageDiagnostic } from './errors.js';
 
 /** @import { CacheRecord, CacheWriteResult, DiagnosticCallback, PersistentCacheAdapter, ResourceCache, StorageOperation } from './contracts.js' */
 
-const TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const MEMORY_BYTES = 8 * 1024 * 1024;
 const MEMORY_ENTRIES = 256;
 const OPERATION_TIMEOUT_MS = 1000;
 
-const objectRecord = value => value !== null && typeof value === 'object' && !Array.isArray(value);
-const validRevision = value => typeof value === 'string' && value.length > 0;
 const abortError = () => new DOMException('The cache lookup was canceled.', 'AbortError');
 
 /**
@@ -48,27 +45,7 @@ export function createResourceCache({
     try { onDiagnostic?.(storageDiagnostic(operation, backend, error)); } catch { /* Diagnostics are optional. */ }
   }
 
-  function fresh(record, time) {
-    return record.savedAt <= time && record.lastAccessed <= time && time < record.expiresAt;
-  }
-
-  /** @returns {CacheRecord|null} */
-  function prepare(value, url, time) {
-    try {
-      if (!objectRecord(value)) return null;
-      const { data, schemaVersion, revision, savedAt, expiresAt, lastAccessed } = value;
-      if (value.url !== url || schemaVersion !== 1 || !validRevision(revision) ||
-          !Number.isSafeInteger(savedAt) || savedAt < 0 ||
-          !Number.isSafeInteger(expiresAt) || expiresAt !== savedAt + TTL_MS ||
-          !Number.isSafeInteger(lastAccessed) || lastAccessed < savedAt ||
-          !fresh({ savedAt, expiresAt, lastAccessed }, time) || !objectRecord(data) ||
-          validateResource(url, data) === false) return null;
-      const record = { url, data, schemaVersion, revision, savedAt, expiresAt, lastAccessed };
-      return { ...record, estimatedBytes: estimateRecordBytes(record) };
-    } catch {
-      return null;
-    }
-  }
+  const prepare = (value, url, time) => prepareCacheRecord(value, url, time, validateResource);
 
   function forget(url) {
     const record = memory.get(url);
