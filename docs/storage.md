@@ -63,6 +63,7 @@ diagnostic callback and policy limits; Node tests need no browser installation.
 | `get(url,{signal})` | Async memory/persistent lookup; validate schema, age and payload before admission. Failures become misses; caller cancellation remains `AbortError`. Storage work consumes no network slot. |
 | `put(record,{ifRevision})` | Bounded write/admission returning `{status:'stored'|'memory'|'skipped'}`. `stored` means transaction **complete**, not request success. If specified, `ifRevision:null` means insert only if absent; a string means replace only that revision. Conditions apply consistently in memory and persistence. |
 | `remove(url,{ifRevision})` | Bounded conditional delete; `true` only if deleted. A stale revision or failed delete returns `false`, with sanitized diagnostics for failures. |
+| `stageLegacy(record)` | Synchronously admit eligible legacy data for quota recovery without replacing equally fresh or fresher memory. Return whether reusable memory admitted it and queue an insert-only transfer. If the adapter declines the insert, a fresher valid persistent copy may replace the still-current staged revision. |
 | `retain(urls)` / `release(token)` | Acquire an opaque lease and release idempotently. Active core responses are protected as temporary working data until `getPokemon` completes/aborts, including newly fetched oversized responses. Leases do not extend TTL. |
 | `settled()` | Wait for operations accepted before the call, including queued touches/transfers. Later work does not prolong the snapshot. All waits are bounded. |
 | `close()` | Stop accepting work, release leases/listeners, bound settlement and close adapters. Repeated calls are harmless; later peeks/gets miss, writes skip, removes return false. Late opens must be closed. |
@@ -77,7 +78,9 @@ The adapter treats a `put` whose `ifRevision` equals the record's revision as a
 touch. It may advance recency and update its byte estimate only for that same live
 revision. It preserves the payload and expiry and never inserts an absent record.
 Backend operations for the same URL must observe submission order. A facade
-`peek` updates memory recency only; a hot `get` can submit a conditional touch.
+`peek` updates memory recency only. Warm and validated cold `get` hits can submit
+conditional touches without waiting for them. Settlement includes the touches
+spawned by reads already accepted when the snapshot was taken.
 
 Register/join request consumers **before** asynchronous cache reads. Enqueue a
 network request only while its pending-entry identity is current and consumers
@@ -104,6 +107,7 @@ Native IndexedDB database: `dexpermuter-api-cache`, version **1**.
 | Persistent cache | 32 MiB estimated bytes **and** 512 entries |
 | Reusable memory | 8 MiB estimated bytes **and** 256 entries |
 | IndexedDB open / operation watchdog | 1,000 ms each, including transaction completion |
+| Facade watchdog | 3,000 ms for a read or remove, 5,000 ms for a write or adapter settlement |
 | Network | 4 requests through body reads; 10,000 ms timeout |
 
 Estimate each record as UTF-8 bytes of `JSON.stringify(record)` **excluding
@@ -123,7 +127,10 @@ the page session. Close on `versionchange`; close handles delivered after timeou
 Do not request persistent-storage permissions or detect private browsing.
 
 On persistent quota abort, run bounded cleanup in a separate transaction and retry
-at most once; then disable persistence for the session. Ordinary cache failures are
+at most once; then disable persistence for the session. The facade forwards its
+watchdog signal to each adapter operation that can mutate storage, including
+conditional touches. The adapter aborts uncommitted transactions on cancellation
+and checks the signal before starting cleanup or retry. Ordinary cache failures are
 nonfatal. Explicit caller cancellation still propagates. Team failures remain
 visible and keep unsaved edits retryable/exportable; library-full and conflict are
 distinct from physical quota or access failure.

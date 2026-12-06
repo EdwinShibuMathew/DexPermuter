@@ -139,15 +139,19 @@ export function createResourceCache({
     const state = mutations.get(url) ?? { latest: 0, pending: 0 };
     mutations.set(url, state);
     state.pending += 1;
-    const operation = perform(state).finally(() => {
+    const followUps = [];
+    const result = perform(state, task => followUps.push(task));
+    const finish = async () => {
+      await Promise.allSettled(followUps);
       if (--state.pending === 0) mutations.delete(url);
       pending.delete(operation);
-    });
+    };
+    const operation = result.then(finish, finish);
     pending.add(operation);
-    return operation;
+    return result;
   }
 
-  function bounded(perform, signal) {
+  function bounded(perform, signal, timeoutMs = operationTimeoutMs) {
     const controller = new AbortController();
     let timer;
     let cancel;
@@ -160,7 +164,7 @@ export function createResourceCache({
       timer = setTimeout(() => {
         reject(new StorageError('timeout'));
         controller.abort();
-      }, operationTimeoutMs);
+      }, timeoutMs);
     });
     const work = (async () => {
       if (signal?.aborted) throw abortError();
@@ -178,11 +182,14 @@ export function createResourceCache({
     if (signal?.aborted) throw abortError();
     const backend = persistent;
     if (!backend) return undefined;
+    // Include lazy open and a margin for the adapter's own phase watchdogs.
+    // Writes may additionally need a separate cleanup transaction and one retry.
+    const deadline = operationTimeoutMs * (operation === 'write' || operation === 'cleanup' ? 5 : 3);
     try {
       return await bounded(activeSignal => {
         if (persistent !== backend) return undefined;
         return perform(backend, activeSignal);
-      }, signal);
+      }, signal, deadline);
     } catch (error) {
       if (signal?.aborted) throw abortError();
       if (persistent === backend) {
@@ -194,6 +201,11 @@ export function createResourceCache({
     }
   }
 
+  function touch(record) {
+    return run('write', (backend, signal) =>
+      backend.put(record, { ifRevision: record.revision, signal }));
+  }
+
   async function get(url, { signal } = {}) {
     if (signal?.aborted) throw abortError();
     if (closed || !isCanonicalCacheUrl(url)) return null;
@@ -201,12 +213,12 @@ export function createResourceCache({
     if (hot) {
       if (persistent) {
         // This is a touch of the same revision. A stale hit must never reinsert it.
-        void track(url, () => run('write', backend => backend.put(hot, { ifRevision: hot.revision })));
+        void track(url, () => touch(hot));
       }
       return hot;
     }
     if (!persistent) return null;
-    return track(url, async state => {
+    return track(url, async (state, followUp) => {
       const revision = state.latest;
       const value = await run('read', (backend, activeSignal) => backend.get(url, { signal: activeSignal }), signal);
       if (signal?.aborted) throw abortError();
@@ -218,7 +230,8 @@ export function createResourceCache({
       if (!record) {
         report('read', 'indexeddb', new StorageError('invalid-data'));
         if (value.url === url && validRevision(value.revision)) {
-          await run('remove', backend => backend.remove(url, { ifRevision: value.revision }), signal);
+          await run('remove', (backend, activeSignal) =>
+            backend.remove(url, { ifRevision: value.revision, signal: activeSignal }), signal);
         }
         if (signal?.aborted) throw abortError();
         return peek(url);
@@ -228,6 +241,7 @@ export function createResourceCache({
       if (existing) return existing;
       const updated = accessed(record, time);
       admit(updated, time);
+      if (updated !== record) followUp(touch(updated));
       return updated;
     });
   }
@@ -263,12 +277,41 @@ export function createResourceCache({
         if (ifRevision !== undefined && matches(previous, ifRevision)) publish();
         return { status: admitted ? 'memory' : 'skipped' };
       }
-      const result = await run('write', backend => backend.put(record, { ifRevision }));
+      const result = await run('write', (backend, signal) => backend.put(record, { ifRevision, signal }));
       if (result?.status === 'stored' || (result === undefined && matches(current(url, now()), ifRevision))) {
         if (ifRevision !== undefined) publish();
       }
       return { status: result?.status === 'stored' ? 'stored' : admitted ? 'memory' : 'skipped' };
     });
+  }
+
+  function stageLegacy(value) {
+    if (closed) return false;
+    const time = now();
+    const url = value?.url;
+    const record = isCanonicalCacheUrl(url) && prepare(value, url, time);
+    if (!record || record.estimatedBytes > maxBytes || maxEntries === 0 ||
+        (current(url, time)?.savedAt ?? -1) >= record.savedAt) return false;
+
+    let admitted = false;
+    void track(url, async state => {
+      admitted = admit(record, time);
+      if (!admitted) return;
+      const mutation = ++nextMutation;
+      state.latest = mutation;
+      const result = await run('write', (backend, signal) =>
+        backend.put(record, { ifRevision: null, signal }));
+      if (result?.status !== 'skipped' || state.latest !== mutation || closed) return;
+
+      const value = await run('read', (backend, signal) => backend.get(url, { signal }));
+      if (closed || state.latest !== mutation) return;
+      const readAt = now();
+      const stored = prepare(value, url, readAt);
+      if (stored && stored.savedAt > record.savedAt && current(url, readAt)?.revision === record.revision) {
+        admit(stored, readAt);
+      }
+    });
+    return admitted;
   }
 
   async function remove(url, { ifRevision } = {}) {
@@ -293,7 +336,7 @@ export function createResourceCache({
         if (ifRevision !== undefined && matches(previous, ifRevision)) discard();
         return deleted;
       }
-      const result = await run('remove', backend => backend.remove(url, { ifRevision }));
+      const result = await run('remove', (backend, signal) => backend.remove(url, { ifRevision, signal }));
       if (ifRevision !== undefined &&
           (result === true || (result === undefined && matches(current(url, now()), ifRevision)))) discard();
       return result === true || deleted;
@@ -351,5 +394,5 @@ export function createResourceCache({
     return closePromise;
   }
 
-  return { peek, get, put, remove, retain, release, settled, close };
+  return { peek, get, put, stageLegacy, remove, retain, release, settled, close };
 }
