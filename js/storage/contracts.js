@@ -127,3 +127,30 @@ export function estimateRecordBytes(record) {
   const { estimatedBytes, ...serialized } = record;
   return new TextEncoder().encode(JSON.stringify(serialized)).byteLength + 128;
 }
+
+export const CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+
+const objectRecord = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+export const validRevision = value => typeof value === 'string' && value.length > 0;
+
+export function isFreshCacheRecord(record, time) {
+  return record.savedAt <= time && record.lastAccessed <= time && time < record.expiresAt;
+}
+
+/** @returns {CacheRecord|null} */
+export function prepareCacheRecord(value, url, time, validateResource) {
+  try {
+    if (!objectRecord(value)) return null;
+    const { data, schemaVersion, revision, savedAt, expiresAt, lastAccessed } = value;
+    if (value.url !== url || schemaVersion !== 1 || !validRevision(revision) ||
+        !Number.isSafeInteger(savedAt) || savedAt < 0 ||
+        !Number.isSafeInteger(expiresAt) || expiresAt !== savedAt + CACHE_TTL_MS ||
+        !Number.isSafeInteger(lastAccessed) || lastAccessed < savedAt ||
+        !isFreshCacheRecord({ savedAt, expiresAt, lastAccessed }, time) || !objectRecord(data) ||
+        validateResource(url, data) === false) return null;
+    const record = { url, data, schemaVersion, revision, savedAt, expiresAt, lastAccessed };
+    return { ...record, estimatedBytes: estimateRecordBytes(record) };
+  } catch {
+    return null;
+  }
+}

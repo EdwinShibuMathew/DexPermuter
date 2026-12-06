@@ -102,7 +102,9 @@ Native IndexedDB database: `dexpermuter-api-cache`, version **1**.
   `lastAccessedUrl` on `[lastAccessed,url]` (deterministic ties).
 - `metadata`, out-of-line key `totals`: `{entries,estimatedBytes}`. Atomically
   update responses and totals on replacement, expiry, removal and LRU eviction.
-  Recompute inconsistent metadata from validated records with bounded work.
+  Reconcile totals on the first mutation per connection and when an operation
+  detects inconsistent accounting. Repair scans at most 1,024 rows within the
+  transaction watchdog and rolls back if it cannot complete.
 - Revisions are unique opaque replacement identifiers. Conditional touches/removals
   cannot affect newer records. Older migration data cannot overwrite fresher data.
 
@@ -139,6 +141,14 @@ and checks the signal before starting cleanup or retry. Ordinary cache failures 
 nonfatal. Explicit caller cancellation still propagates. Team failures remain
 visible and keep unsaved edits retryable/exportable; library-full and conflict are
 distinct from physical quota or access failure.
+
+The native adapter keeps operations for one URL in submission order, including quota
+retry. Its end-to-end watchdog counts time queued, opening, and in transactions.
+Cancellation and timeout attempt rollback and settle independently of late terminal
+events. Quota recovery requires a confirmed transaction abort. Cleanup checks the
+write's freshness and original revision condition before reclaiming space. It
+preserves the target and removes expired or invalid records before evicting live LRU
+entries. The retry checks the original revision condition again.
 
 Error categories: `quota`, `access-blocked`, `unavailable`, `timeout`, `aborted`,
 `version`, `conflict`, `library-full`, `invalid-data`, `unknown`. Only explicit domain
