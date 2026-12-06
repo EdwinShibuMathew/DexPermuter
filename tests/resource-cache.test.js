@@ -704,3 +704,80 @@ for (const timing of ['before handoff', 'after handoff']) {
     });
   }
 }
+
+for (const matched of [false, true]) {
+  test(`recovery preserves settlement order across a later conditional write (${matched ? 'matched' : 'mismatch'})`, { timeout: 2000 }, async () => {
+    const finishFirst = Promise.withResolvers();
+    const finishConditional = Promise.withResolvers();
+    const finishLater = Promise.withResolvers();
+    const laterStarted = Promise.withResolvers();
+    const submitted = [];
+    const { cache } = fixture({
+      maxEntries: 0,
+      adapter: adapter({
+        async put(value) {
+          submitted.push(value.revision);
+          if (value.url === url(1)) await finishFirst.promise;
+          if (value.revision === 'conditional') return finishConditional.promise;
+          if (value.url === url(3)) {
+            laterStarted.resolve();
+            await finishLater.promise;
+          }
+          return { status: 'stored' };
+        },
+      }),
+    });
+    cache.stageLegacy(record(1));
+    cache.stageLegacy(record(2, { revision: 'legacy' }));
+    let earlierDone = false;
+    let includingWriteDone = false;
+    const earlier = cache.settled().then(() => { earlierDone = true; });
+    const write = cache.put(record(2, { revision: 'conditional' }), { ifRevision: matched ? null : 'stale' });
+    const includingWrite = cache.settled().then(() => { includingWriteDone = true; });
+    cache.stageLegacy(record(3));
+    const status = matched ? 'stored' : 'skipped';
+    try {
+      finishFirst.resolve();
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(earlierDone, true);
+      assert.equal(includingWriteDone, false);
+      assert.deepEqual(submitted, ['conditional', 'initial-1']);
+
+      finishConditional.resolve({ status });
+      assert.deepEqual(await write, { status });
+      await laterStarted.promise;
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(includingWriteDone, true);
+      assert.deepEqual(submitted, matched
+        ? ['conditional', 'initial-1', 'initial-3']
+        : ['conditional', 'initial-1', 'legacy', 'initial-3']);
+    } finally {
+      finishFirst.resolve();
+      finishConditional.resolve({ status });
+      finishLater.resolve();
+      await cache.close();
+    }
+  });
+
+  test(`recovery defers memory admission during a conditional write (${matched ? 'matched' : 'mismatch'})`, async () => {
+    const commit = Promise.withResolvers();
+    const writes = [];
+    const { cache } = fixture({ adapter: adapter({
+      async put(value) {
+        writes.push(value.revision);
+        return value.revision === 'conditional' ? commit.promise : { status: 'stored' };
+      },
+    }) });
+    const write = cache.put(record(1, { revision: 'conditional' }), { ifRevision: matched ? null : 'stale' });
+    const admitted = cache.stageLegacy(record(1, { revision: 'legacy' }));
+    const immediate = cache.peek(url(1));
+    const status = matched ? 'stored' : 'skipped';
+    commit.resolve({ status });
+    assert.deepEqual(await write, { status });
+    await cache.settled();
+    assert.equal(admitted, false);
+    assert.equal(immediate, null);
+    assert.equal(cache.peek(url(1))?.revision, matched ? 'conditional' : 'legacy');
+    assert.deepEqual(writes, matched ? ['conditional'] : ['conditional', 'legacy']);
+  });
+}

@@ -234,6 +234,17 @@ export function createResourceCache({
     return condition === undefined || (record?.revision ?? null) === condition;
   }
 
+  async function trackConditionalMutation(state, order, operation, followUp) {
+    const operations = state.conditionalMutations ??= new Set();
+    const mutation = { order, operation, followUp };
+    operations.add(mutation);
+    try {
+      return await operation;
+    } finally {
+      operations.delete(mutation);
+    }
+  }
+
   /** @returns {Promise<CacheWriteResult>} */
   async function put(value, { ifRevision } = {}) {
     if (closed) return { status: 'skipped' };
@@ -246,7 +257,7 @@ export function createResourceCache({
     }
     const previous = current(url, time);
     if (previous && !matches(previous, ifRevision)) return { status: 'skipped' };
-    return track(url, async state => {
+    return track(url, async (state, followUp) => {
       const mutation = ++nextMutation;
       let admitted = false;
       const publish = () => {
@@ -261,28 +272,35 @@ export function createResourceCache({
         if (ifRevision !== undefined && matches(previous, ifRevision)) publish();
         return { status: admitted ? 'memory' : 'skipped' };
       }
-      const result = await run('write', (backend, signal) => backend.put(record, { ifRevision, signal }));
-      if (result?.status === 'stored' || (result === undefined && matches(current(url, now()), ifRevision))) {
-        if (ifRevision !== undefined) publish();
-      }
-      return { status: result?.status === 'stored' ? 'stored' : admitted ? 'memory' : 'skipped' };
+      const operation = run('write', (backend, signal) =>
+        backend.put(record, { ifRevision, signal })).then(result => {
+        const stored = result?.status === 'stored';
+        if (ifRevision !== undefined) {
+          if (stored) state.confirmedMutation = mutation;
+          if (stored || (result === undefined && matches(current(url, now()), ifRevision))) {
+            publish();
+          }
+        }
+        return { status: stored ? 'stored' : admitted ? 'memory' : 'skipped' };
+      });
+      return ifRevision === undefined ? operation : trackConditionalMutation(state, mutation, operation, followUp);
     });
   }
 
   // undefined means persistence is unavailable; null means it did not confirm a copy.
-  async function transferLegacy(record, state, isCurrent, { order, onReady, onLaterDelete }) {
-    function deferToLaterDelete() {
-      if (!state.conditionalDeletes?.size) return false;
-      const later = [...state.conditionalDeletes].findLast(deletion => deletion.order > order);
+  async function transferLegacy(record, state, isCurrent, { order, onReady, onLaterMutation }) {
+    function deferToLaterMutation() {
+      if (!state.conditionalMutations?.size) return false;
+      const later = [...state.conditionalMutations].findLast(mutation => mutation.order > order);
       if (!later) return false;
-      onLaterDelete?.(later);
+      onLaterMutation?.(later);
       return true;
     }
 
-    // An insert-only write submitted behind a delete could recreate its key.
-    while (isCurrent() && state.conditionalDeletes?.size) {
-      if (deferToLaterDelete()) return null;
-      await Promise.allSettled([...state.conditionalDeletes].map(deletion => deletion.operation));
+    // A transfer must observe conditional mutations before submitting storage work.
+    while (isCurrent() && state.conditionalMutations?.size) {
+      if (deferToLaterMutation()) return null;
+      await Promise.allSettled([...state.conditionalMutations].map(mutation => mutation.operation));
     }
     const start = now();
     if (!isCurrent() || !fresh(record, start)) return null;
@@ -293,7 +311,7 @@ export function createResourceCache({
     if (!isCurrent()) return null;
     if (insert?.status === 'stored') return record;
     if (!insert) return undefined;
-    if (deferToLaterDelete()) return null;
+    if (deferToLaterMutation()) return null;
 
     const value = await run('read', (backend, signal) => backend.get(url, { signal }));
     if (!isCurrent()) return null;
@@ -302,7 +320,7 @@ export function createResourceCache({
     const stored = prepare(value, url, time);
     if (!stored) return null;
     if (stored.savedAt >= record.savedAt) return stored;
-    if (!fresh(record, time) || stored.revision === record.revision || deferToLaterDelete()) return null;
+    if (!fresh(record, time) || stored.revision === record.revision || deferToLaterMutation()) return null;
     const replacement = await run('write', (backend, signal) =>
       backend.put(record, { ifRevision: stored.revision, signal }));
     if (!isCurrent()) return null;
@@ -347,7 +365,7 @@ export function createResourceCache({
 
     const tryAdmit = time => record.estimatedBytes <= maxBytes && maxEntries > 0 &&
       (current(url, time)?.savedAt ?? -1) < record.savedAt && admit(record, time);
-    const deferAdmission = transfer && mutations.get(url)?.conditionalDeletes?.size > 0;
+    const deferAdmission = transfer && mutations.get(url)?.conditionalMutations?.size > 0;
     const admitted = !deferAdmission && tryAdmit(time);
     if (transfer && (admitted || persistent || deferAdmission)) {
       void track(url, state => {
@@ -355,8 +373,8 @@ export function createResourceCache({
         if (admitted) state.latest = order;
         if (!persistent && !deferAdmission) return Promise.resolve();
         let revision = state.latest;
-        const deletion = state.confirmedDeletion;
-        const isCurrent = () => !closed && state.latest === revision && state.confirmedDeletion === deletion;
+        const confirmed = state.confirmedMutation;
+        const isCurrent = () => !closed && state.latest === revision && state.confirmedMutation === confirmed;
         async function runRecovery(order) {
           if (!persistent && !deferAdmission) return;
           const stored = await transferLegacy(record, state, isCurrent, {
@@ -364,12 +382,12 @@ export function createResourceCache({
             onReady(time) {
               if (deferAdmission && tryAdmit(time)) revision = state.latest = ++nextMutation;
             },
-            onLaterDelete(later) {
-              // Reserve at the delete's order before later transfers can dispatch.
+            onLaterMutation(later) {
+              // Reserve at the mutation's order before later transfers can dispatch.
               later.followUp(scheduleRecovery(later.order, async () => {
                 if (!isCurrent()) return;
-                const deleted = await later.operation;
-                if (!deleted && isCurrent()) await runRecovery(later.order);
+                await later.operation;
+                if (isCurrent()) await runRecovery(later.order);
               }));
             },
           });
@@ -394,9 +412,9 @@ export function createResourceCache({
     return track(url, async state => {
       const order = ++nextMutation;
       const revision = state.latest;
-      const deletion = state.confirmedDeletion;
-      const isCurrent = () => !closed && state.latest === revision && state.confirmedDeletion === deletion;
-      const stored = persistent || state.conditionalDeletes?.size
+      const confirmed = state.confirmedMutation;
+      const isCurrent = () => !closed && state.latest === revision && state.confirmedMutation === confirmed;
+      const stored = persistent || state.conditionalMutations?.size
         ? await transferLegacy(record, state, isCurrent, { order }) : undefined;
       if (!isCurrent()) return false;
       const time = now();
@@ -438,20 +456,12 @@ export function createResourceCache({
       const operation = run('remove', (backend, signal) =>
         backend.remove(url, { ifRevision, signal })).then(result => {
         if (ifRevision !== undefined) {
-          if (result === true) state.confirmedDeletion = mutation;
+          if (result === true) state.confirmedMutation = mutation;
           if (result === true || (result === undefined && matches(current(url, now()), ifRevision))) discard();
         }
         return result === true || deleted;
       });
-      if (ifRevision === undefined) return operation;
-      const deletes = state.conditionalDeletes ??= new Set();
-      const deletion = { order: mutation, operation, followUp };
-      deletes.add(deletion);
-      try {
-        return await operation;
-      } finally {
-        deletes.delete(deletion);
-      }
+      return ifRevision === undefined ? operation : trackConditionalMutation(state, mutation, operation, followUp);
     });
   }
 

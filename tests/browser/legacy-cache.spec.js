@@ -181,3 +181,60 @@ test('queued recovery does not recreate a conditionally deleted IndexedDB record
   expect(result).toEqual({ removed: true, targetPuts: 0, stored: null });
   expect(api.calls).toHaveLength(0);
 });
+
+test('earlier recovery settlement is independent of a stale conditional IndexedDB write', async ({ page, api }) => {
+  await page.goto('./');
+  const result = await page.evaluate(async ({ resource }) => {
+    const { validateResource } = await import('./js/api.js');
+    const { CACHE_TTL_MS } = await import('./js/storage/contracts.js');
+    const { createIndexedDbCache } = await import('./js/storage/indexeddb-cache.js');
+    const { createResourceCache } = await import('./js/storage/resource-cache.js');
+    const now = () => 10_000;
+    const adapter = createIndexedDbCache({ validateResource, now });
+    const row = {
+      url: resource, schemaVersion: 1, revision: 'disk', data: { name: 'before' },
+      savedAt: now() - 1, expiresAt: now() - 1 + CACHE_TTL_MS, lastAccessed: now() - 1,
+    };
+    await adapter.put(row);
+    const holdQueue = Promise.withResolvers();
+    const conditionalCompleted = Promise.withResolvers();
+    const publishConditional = Promise.withResolvers();
+    let legacyPuts = 0;
+    const cache = createResourceCache({ validateResource, now, maxEntries: 0, adapter: {
+      ...adapter,
+      async put(value, options) {
+        if (value.url !== resource) return holdQueue.promise;
+        if (value.revision === 'conditional') {
+          const result = await adapter.put(value, options);
+          conditionalCompleted.resolve();
+          await publishConditional.promise;
+          return result;
+        }
+        legacyPuts += 1;
+        return adapter.put(value, options);
+      },
+    } });
+    try {
+      cache.stageLegacy({ ...row, url: new URL('../2/', resource).href, revision: 'blocker' });
+      cache.stageLegacy({ ...row, revision: 'legacy', savedAt: now(), expiresAt: now() + CACHE_TTL_MS, lastAccessed: now() });
+      let earlierDone = false;
+      const snapshot = cache.settled().then(() => { earlierDone = true; });
+      const write = cache.put({ ...row, revision: 'conditional' }, { ifRevision: 'stale' });
+      await conditionalCompleted.promise;
+      holdQueue.resolve({ status: 'stored' });
+      await new Promise(resolve => setTimeout(resolve, 0));
+      const before = { earlierDone, legacyPuts };
+      publishConditional.resolve();
+      const { status } = await write;
+      await snapshot;
+      await cache.settled();
+      return { before, status, stored: (await adapter.get(resource))?.revision };
+    } finally {
+      holdQueue.resolve({ status: 'stored' });
+      publishConditional.resolve();
+      await cache.close();
+    }
+  }, { resource });
+  expect(result).toEqual({ before: { earlierDone: true, legacyPuts: 0 }, status: 'skipped', stored: 'legacy' });
+  expect(api.calls).toHaveLength(0);
+});
