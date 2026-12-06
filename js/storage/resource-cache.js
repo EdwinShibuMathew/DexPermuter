@@ -269,10 +269,19 @@ export function createResourceCache({
   }
 
   // undefined means persistence is unavailable; null means it did not confirm a copy.
-  async function transferLegacy(record, state, isCurrent, onReady) {
+  async function transferLegacy(record, state, isCurrent, { order, onReady, onLaterDelete }) {
+    function deferToLaterDelete() {
+      if (!state.conditionalDeletes?.size) return false;
+      const later = [...state.conditionalDeletes].findLast(deletion => deletion.order > order);
+      if (!later) return false;
+      onLaterDelete?.(later);
+      return true;
+    }
+
     // An insert-only write submitted behind a delete could recreate its key.
     while (isCurrent() && state.conditionalDeletes?.size) {
-      await Promise.allSettled([...state.conditionalDeletes]);
+      if (deferToLaterDelete()) return null;
+      await Promise.allSettled([...state.conditionalDeletes].map(deletion => deletion.operation));
     }
     const start = now();
     if (!isCurrent() || !fresh(record, start)) return null;
@@ -283,6 +292,7 @@ export function createResourceCache({
     if (!isCurrent()) return null;
     if (insert?.status === 'stored') return record;
     if (!insert) return undefined;
+    if (deferToLaterDelete()) return null;
 
     const value = await run('read', (backend, signal) => backend.get(url, { signal }));
     if (!isCurrent()) return null;
@@ -291,7 +301,7 @@ export function createResourceCache({
     const stored = prepare(value, url, time);
     if (!stored) return null;
     if (stored.savedAt >= record.savedAt) return stored;
-    if (!fresh(record, time) || stored.revision === record.revision) return null;
+    if (!fresh(record, time) || stored.revision === record.revision || deferToLaterDelete()) return null;
     const replacement = await run('write', (backend, signal) =>
       backend.put(record, { ifRevision: stored.revision, signal }));
     if (!isCurrent()) return null;
@@ -311,25 +321,39 @@ export function createResourceCache({
     const admitted = !deferAdmission && tryAdmit(time);
     if (transfer && (admitted || persistent || deferAdmission)) {
       void track(url, state => {
-        if (admitted) state.latest = ++nextMutation;
+        const order = ++nextMutation;
+        if (admitted) state.latest = order;
         if (!persistent && !deferAdmission) return Promise.resolve();
         let revision = state.latest;
         const deletion = state.confirmedDeletion;
         const isCurrent = () => !closed && state.latest === revision && state.confirmedDeletion === deletion;
-        // Register now for settlement, but start the watchdog only at dispatch.
-        const job = recoveryTail.then(async () => {
-          if (!persistent && !deferAdmission) return;
-          const stored = await transferLegacy(record, state, isCurrent, time => {
-            if (deferAdmission && tryAdmit(time)) revision = state.latest = ++nextMutation;
+        function enqueueRecovery(order) {
+          const job = recoveryTail.then(async () => {
+            if (!persistent && !deferAdmission) return;
+            const stored = await transferLegacy(record, state, isCurrent, {
+              order,
+              onReady(time) {
+                if (deferAdmission && tryAdmit(time)) revision = state.latest = ++nextMutation;
+              },
+              onLaterDelete(later) {
+                // Move settlement ownership to the delete. Its raw result must
+                // finish before the continuation joins the recovery queue.
+                later.followUp(later.operation.then(() => {
+                  if (isCurrent()) return enqueueRecovery(later.order);
+                }));
+              },
+            });
+            const readAt = now();
+            if (isCurrent() && stored?.savedAt > record.savedAt &&
+                fresh(stored, readAt) && current(url, readAt)?.revision === record.revision) {
+              admit(stored, readAt);
+            }
           });
-          const readAt = now();
-          if (isCurrent() && stored?.savedAt > record.savedAt &&
-              fresh(stored, readAt) && current(url, readAt)?.revision === record.revision) {
-            admit(stored, readAt);
-          }
-        });
-        recoveryTail = job.catch(() => {});
-        return job;
+          recoveryTail = job.catch(() => {});
+          return job;
+        }
+        // Register now for settlement, but start the watchdog only at dispatch.
+        return enqueueRecovery(order);
       });
     }
     return admitted;
@@ -341,11 +365,12 @@ export function createResourceCache({
     const record = isCanonicalCacheUrl(url) && prepare(value, url, now());
     if (!record) return false;
     return track(url, async state => {
+      const order = ++nextMutation;
       const revision = state.latest;
       const deletion = state.confirmedDeletion;
       const isCurrent = () => !closed && state.latest === revision && state.confirmedDeletion === deletion;
       const stored = persistent || state.conditionalDeletes?.size
-        ? await transferLegacy(record, state, isCurrent) : undefined;
+        ? await transferLegacy(record, state, isCurrent, { order }) : undefined;
       if (!isCurrent()) return false;
       const time = now();
       const existing = current(url, time);
@@ -365,7 +390,7 @@ export function createResourceCache({
     if (closed || !isCanonicalCacheUrl(url)) return false;
     const previous = current(url, now());
     if (previous && !matches(previous, ifRevision)) return false;
-    return track(url, async state => {
+    return track(url, async (state, followUp) => {
       const mutation = ++nextMutation;
       let deleted = false;
       const discard = () => {
@@ -393,11 +418,12 @@ export function createResourceCache({
       });
       if (ifRevision === undefined) return operation;
       const deletes = state.conditionalDeletes ??= new Set();
-      deletes.add(operation);
+      const deletion = { order: mutation, operation, followUp };
+      deletes.add(deletion);
       try {
         return await operation;
       } finally {
-        deletes.delete(operation);
+        deletes.delete(deletion);
       }
     });
   }
