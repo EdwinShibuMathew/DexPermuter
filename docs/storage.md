@@ -82,8 +82,9 @@ may replace the still-current staged revision in memory. A legacy insert waits f
 pending conditional deletes on its URL. A confirmed deletion supersedes the
 transfer, and a revision mismatch leaves it eligible. Recovery defers memory
 admission for a candidate captured during a pending conditional delete. A delete
-accepted after a transfer owns any recovery continuation it delays. Earlier
-settlement snapshots can finish while the delete is pending. Startup leaves
+accepted after a transfer owns any recovery continuation it delays and reserves
+its queue position at the delete's acceptance order. Earlier settlement
+snapshots can finish while the delete is pending. Startup leaves
 the legacy key eligible for another sweep in this case.
 
 The adapter treats a `put` whose `ifRevision` equals the record's revision as a

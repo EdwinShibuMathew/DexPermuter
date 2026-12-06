@@ -40,7 +40,8 @@ export function createResourceCache({
   let closed = false;
   let adapterClosePromise;
   let closePromise;
-  let recoveryTail = Promise.resolve();
+  const recoveryQueue = [];
+  let drainingRecovery = false;
 
   function report(operation, backend, error) {
     try { onDiagnostic?.(storageDiagnostic(operation, backend, error)); } catch { /* Diagnostics are optional. */ }
@@ -308,6 +309,35 @@ export function createResourceCache({
     return replacement?.status === 'stored' ? record : replacement ? null : undefined;
   }
 
+  async function drainRecovery() {
+    while (recoveryQueue.length) {
+      const job = recoveryQueue.shift();
+      try {
+        await job.run();
+        job.resolve();
+      } catch (error) {
+        job.reject(error);
+      }
+    }
+    drainingRecovery = false;
+  }
+
+  function scheduleRecovery(order, run) {
+    return new Promise((resolve, reject) => {
+      const job = { order, run, resolve, reject };
+      if (!recoveryQueue.length || recoveryQueue.at(-1).order <= order) {
+        recoveryQueue.push(job);
+      } else {
+        const index = recoveryQueue.findIndex(queued => queued.order > order);
+        recoveryQueue.splice(index, 0, job);
+      }
+      if (!drainingRecovery) {
+        drainingRecovery = true;
+        queueMicrotask(() => { void drainRecovery(); });
+      }
+    });
+  }
+
   function stageLegacy(value, { transfer = true } = {}) {
     if (closed) return false;
     const time = now();
@@ -327,33 +357,30 @@ export function createResourceCache({
         let revision = state.latest;
         const deletion = state.confirmedDeletion;
         const isCurrent = () => !closed && state.latest === revision && state.confirmedDeletion === deletion;
-        function enqueueRecovery(order) {
-          const job = recoveryTail.then(async () => {
-            if (!persistent && !deferAdmission) return;
-            const stored = await transferLegacy(record, state, isCurrent, {
-              order,
-              onReady(time) {
-                if (deferAdmission && tryAdmit(time)) revision = state.latest = ++nextMutation;
-              },
-              onLaterDelete(later) {
-                // Move settlement ownership to the delete. Its raw result must
-                // finish before the continuation joins the recovery queue.
-                later.followUp(later.operation.then(() => {
-                  if (isCurrent()) return enqueueRecovery(later.order);
-                }));
-              },
-            });
-            const readAt = now();
-            if (isCurrent() && stored?.savedAt > record.savedAt &&
-                fresh(stored, readAt) && current(url, readAt)?.revision === record.revision) {
-              admit(stored, readAt);
-            }
+        async function runRecovery(order) {
+          if (!persistent && !deferAdmission) return;
+          const stored = await transferLegacy(record, state, isCurrent, {
+            order,
+            onReady(time) {
+              if (deferAdmission && tryAdmit(time)) revision = state.latest = ++nextMutation;
+            },
+            onLaterDelete(later) {
+              // Reserve at the delete's order before later transfers can dispatch.
+              later.followUp(scheduleRecovery(later.order, async () => {
+                if (!isCurrent()) return;
+                const deleted = await later.operation;
+                if (!deleted && isCurrent()) await runRecovery(later.order);
+              }));
+            },
           });
-          recoveryTail = job.catch(() => {});
-          return job;
+          const readAt = now();
+          if (isCurrent() && stored?.savedAt > record.savedAt &&
+              fresh(stored, readAt) && current(url, readAt)?.revision === record.revision) {
+            admit(stored, readAt);
+          }
         }
         // Register now for settlement, but start the watchdog only at dispatch.
-        return enqueueRecovery(order);
+        return scheduleRecovery(order, () => runRecovery(order));
       });
     }
     return admitted;

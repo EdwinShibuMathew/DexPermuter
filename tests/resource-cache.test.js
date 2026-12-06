@@ -650,3 +650,57 @@ test('startup migration can leave the legacy key eligible when a newer delete ar
     await cache.close();
   }
 });
+
+for (const timing of ['before handoff', 'after handoff']) {
+  for (const matched of [false, true]) {
+    test(`deferred recovery reserves its position (${timing}, ${matched ? 'matched' : 'mismatch'})`, { timeout: 2000 }, async () => {
+      const finishFirst = Promise.withResolvers();
+      const finishDelete = Promise.withResolvers();
+      const laterStarted = Promise.withResolvers();
+      const finishLater = Promise.withResolvers();
+      const writes = [];
+      const { cache } = fixture({
+        maxEntries: 0,
+        adapter: adapter({
+          async put(value) {
+            writes.push(value.url);
+            if (value.url === url(1)) await finishFirst.promise;
+            if (value.url === url(3)) {
+              laterStarted.resolve();
+              await finishLater.promise;
+            }
+            return { status: 'stored' };
+          },
+          remove: () => finishDelete.promise,
+        }),
+      });
+      cache.stageLegacy(record(1));
+      cache.stageLegacy(record(2));
+      const deletion = cache.remove(url(2), { ifRevision: 'disk' });
+      let settled = false;
+      const snapshot = cache.settled().then(() => { settled = true; });
+      try {
+        if (timing === 'before handoff') cache.stageLegacy(record(3));
+        finishFirst.resolve();
+        await new Promise(resolve => setImmediate(resolve));
+        if (timing === 'after handoff') cache.stageLegacy(record(3));
+        await new Promise(resolve => setImmediate(resolve));
+        assert.deepEqual(writes, [url(1)]);
+        assert.equal(settled, false);
+
+        finishDelete.resolve(matched);
+        assert.equal(await deletion, matched);
+        await laterStarted.promise;
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(settled, true);
+        assert.deepEqual(writes, matched ? [url(1), url(3)] : [url(1), url(2), url(3)]);
+      } finally {
+        finishFirst.resolve();
+        finishDelete.resolve(matched);
+        finishLater.resolve();
+        await snapshot;
+        await cache.close();
+      }
+    });
+  }
+}
