@@ -1,6 +1,6 @@
 import { readFile } from 'node:fs/promises';
 import { test, expect, apiData, freezeTime, submit } from './fixtures.js';
-import { TEAM_PREFIX } from '../../js/teams.js';
+import { TEAM_PREFIX } from '../../js/storage/team-storage.js';
 
 const memberButton = (page, number) => page.locator(`#results-grid .team-member-button[data-number="${number}"]`);
 const row = (page, number) => page.locator(`#team-roster > li[data-number="${number}"]`);
@@ -259,6 +259,25 @@ test('note autosave retains focused roster controls and search input', async ({ 
   expect((await records(page))[0].note).toBe('Another pending note');
 });
 
+test('visibility and unload handlers synchronously flush pending notes', async ({ page }) => {
+  await freezeTime(page);
+  await page.goto('./');
+  await newTeam(page);
+  const notes = page.getByLabel('Team notes', { exact: true });
+  await notes.fill('Save when hidden');
+  expect((await records(page))[0].note).toBe('');
+  await page.evaluate(() => {
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+    document.dispatchEvent(new Event('visibilitychange'));
+    delete document.visibilityState;
+  });
+  expect((await records(page))[0].note).toBe('Save when hidden');
+  await notes.fill('Save on unload');
+  const mayLeave = await page.evaluate(() => window.dispatchEvent(new Event('beforeunload', { cancelable: true })));
+  expect(mayLeave).toBe(true);
+  expect((await records(page))[0].note).toBe('Save on unload');
+});
+
 test('legacy saves and backups become editable teams without eager writes or traffic', async ({ page, api }) => {
   const legacy = legacyRecord();
   await page.addInitScript(({ prefix, record }) => localStorage.setItem(prefix + record.id, JSON.stringify(record)), { prefix: TEAM_PREFIX, record: legacy });
@@ -334,10 +353,84 @@ test('failed saves allow searching but protect team switches and recover on retr
   page.once('dialog', dialog => dialog.dismiss());
   await newTeam(page);
   await expect(page.locator('#member-count')).toHaveText('2 members');
-  await page.evaluate(() => { window.__allowTeamWrites = true; });
+  await page.evaluate(() => {
+    window.dispatchEvent(new StorageEvent('storage', { storageArea: localStorage }));
+    window.__allowTeamWrites = true;
+  });
+  await expect(page.locator('#team-conflict')).toBeHidden();
   await page.getByRole('button', { name: 'Retry save', exact: true }).click();
   expect((await records(page))[0].note).toBe('Keep these edits');
   await expect(page.locator('#team-status')).toHaveText('Saved on this device.');
+});
+
+test('blocked storage on first save retains an exportable draft and allows retry', async ({ page }) => {
+  await page.addInitScript(() => {
+    const descriptor = Object.getOwnPropertyDescriptor(window, 'localStorage');
+    window.__allowStorageAccess = false;
+    Object.defineProperty(window, 'localStorage', {
+      ...descriptor,
+      get() {
+        if (!window.__allowStorageAccess) throw new DOMException('Blocked', 'SecurityError');
+        return descriptor.get.call(window);
+      },
+    });
+  });
+  await page.goto('./');
+  await submit(page, '1');
+  await memberButton(page, 1).click();
+  await expect(page.locator('#team-error')).toContainText('access is blocked');
+  const backup = await downloadBackup(page, '#backup-current');
+  expect(backup.teams[0].members.map(member => member.number)).toEqual([1]);
+  await page.evaluate(() => { window.__allowStorageAccess = true; });
+  await page.getByRole('button', { name: 'Retry save', exact: true }).click();
+  await expect(page.locator('#team-status')).toHaveText('Saved on this device.');
+  expect((await records(page))[0].id).toBe(backup.teams[0].id);
+});
+
+test('backup retry replaces export feedback while current-team export preserves autosave errors', async ({ page }) => {
+  await page.goto('./');
+  await newTeam(page, 'Saved team');
+  const original = await downloadBackup(page);
+  const backupStatus = page.locator('#backup-status');
+  const teamError = page.locator('#team-error');
+  await expect(backupStatus).toContainText('Backup downloaded');
+  await page.evaluate(() => {
+    window.__backupUrls = 0;
+    window.__blockStorage = true;
+    const createObjectURL = URL.createObjectURL.bind(URL);
+    const getStorage = Object.getOwnPropertyDescriptor(window, 'localStorage').get;
+    URL.createObjectURL = blob => {
+      window.__backupUrls += 1;
+      return createObjectURL(blob);
+    };
+    Object.defineProperty(window, 'localStorage', {
+      get() {
+        if (window.__blockStorage) throw new DOMException('Blocked', 'SecurityError');
+        return getStorage.call(window);
+      },
+    });
+  });
+  await page.locator('#export-teams').click();
+  await expect(backupStatus).toContainText('Storage access was blocked');
+  await expect(backupStatus).toHaveClass(/error-text/);
+  await expect(teamError).toHaveText('');
+  expect(await page.evaluate(() => window.__backupUrls)).toBe(0);
+
+  await page.evaluate(() => { window.__blockStorage = false; });
+  expect(await downloadBackup(page)).toEqual(original);
+  await expect(backupStatus).toContainText('Backup downloaded');
+  await expect(backupStatus).not.toHaveClass(/error-text/);
+  await expect(teamError).toHaveText('');
+
+  await page.evaluate(() => { window.__blockStorage = true; });
+  await page.getByLabel('Team notes', { exact: true }).fill('Pending edit');
+  await page.locator('#export-teams').click();
+  await expect(backupStatus).toContainText('Storage access was blocked');
+  await expect(teamError).toContainText('Browser storage access is blocked');
+  const current = await downloadBackup(page, '#backup-current');
+  expect(current.teams).toEqual([{ ...original.teams[0], note: 'Pending edit' }]);
+  await expect(backupStatus).toContainText('Backup downloaded');
+  await expect(teamError).toContainText('Browser storage access is blocked');
 });
 
 test('other-tab changes pause autosave and preserve both versions through copy and backup', async ({ page, context }) => {
@@ -387,6 +480,7 @@ for (const externalChange of ['edit', 'deletion']) {
       await openLibrary(other);
       other.once('dialog', dialog => dialog.accept());
       await other.locator('#team-list li').getByRole('button', { name: 'Delete', exact: true }).click();
+      await other.clock.runFor(1);
     }
     await expect(page.locator('#team-conflict')).toBeVisible();
     const remoteRaw = await other.evaluate(({ prefix, id }) => localStorage.getItem(prefix + id), { prefix: TEAM_PREFIX, id: original.id });
@@ -507,8 +601,38 @@ test('new, rename, open and delete keep separate teams and preserve the search',
   expect((await records(page))).toHaveLength(2);
   page.once('dialog', dialog => dialog.accept());
   await first.getByRole('button', { name: 'Delete', exact: true }).click();
-  expect((await records(page)).map(record => record.name)).toEqual(['Second team']);
   await expect(page.getByRole('button', { name: 'New team', exact: true })).toBeFocused();
+  expect((await records(page)).map(record => record.name)).toEqual(['Second team']);
+});
+
+test('deleting an inactive team rejects an edit made while confirmation is open', async ({ page, context }) => {
+  await page.goto('./');
+  await newTeam(page, 'Inactive team');
+  const [inactive] = await records(page);
+  await newTeam(page, 'Active team');
+  const other = await context.newPage();
+  await other.goto('./');
+  await openLibrary(page);
+  const deleteButton = page.locator('#team-list li').filter({ hasText: 'Inactive team' }).getByRole('button', { name: 'Delete' });
+  const latest = { ...inactive, name: 'Latest saved name' };
+  // Change the saved name without refreshing the rendered library row.
+  await page.evaluate(({ prefix, latest }) => localStorage.setItem(prefix + latest.id, JSON.stringify(latest)), { prefix: TEAM_PREFIX, latest });
+  const remote = { ...latest, name: 'Renamed in another tab', note: 'Keep this edit' };
+  await Promise.all([
+    page.waitForEvent('dialog').then(async dialog => {
+      try {
+        expect(dialog.message()).toContain('Latest saved name');
+        await other.evaluate(({ prefix, remote }) => localStorage.setItem(prefix + remote.id, JSON.stringify(remote)), { prefix: TEAM_PREFIX, remote });
+      } finally {
+        await dialog.accept();
+      }
+    }),
+    deleteButton.click(),
+  ]);
+  await expect(page.locator('#team-error')).toContainText('The saved team changed');
+  expect((await records(page)).find(record => record.id === inactive.id)).toEqual(remote);
+  await expect(page.locator('#active-team-name')).toHaveText('Active team');
+  await other.close();
 });
 
 test('restore validates all records, reports partial failures and preserves unreadable data', async ({ page, api }) => {
@@ -524,10 +648,12 @@ test('restore validates all records, reports partial failures and preserves unre
   await expect(page.locator('#team-recovery')).toContainText('1 saved record');
   const first = backupRecord('partial-1', '<img src=x onerror=alert(1)>');
   await restore(page, { version: 2, teams: [first, { ...backupRecord('invalid'), members: [{ number: 1026 }] }] });
-  await expect(page.locator('#team-error')).toContainText('1 to 1025');
+  await expect(page.locator('#backup-status')).toContainText('1 to 1025');
+  await expect(page.locator('#import-teams')).toBeEnabled();
+  await expect(page.locator('#export-teams')).toBeEnabled();
   expect(await page.evaluate(prefix => Object.keys(localStorage).filter(key => key.startsWith(prefix)).length, TEAM_PREFIX)).toBe(1);
   await restore(page, { version: 2, teams: [first, backupRecord('partial-2')] });
-  await expect(page.locator('#backup-status')).toHaveText('1 imported · 0 skipped · 1 failed.');
+  await expect(page.locator('#backup-status')).toContainText('1 imported · 0 skipped · 1 failed.');
   await openLibrary(page);
   await expect(page.locator('#team-list strong')).toHaveText(first.name);
   expect(await page.locator('#team-list img').count()).toBe(0);
@@ -535,3 +661,75 @@ test('restore validates all records, reports partial failures and preserves unre
   expect(api.calls).toHaveLength(0);
 });
 
+
+test('bulk restore yields to browser tasks before all teams are saved', async ({ page }) => {
+  await page.addInitScript(prefix => {
+    let writes = 0;
+    const set = Storage.prototype.setItem;
+    Storage.prototype.setItem = function (key, value) {
+      set.call(this, key, value);
+      if (!key.startsWith(prefix) || ++writes !== 1) return;
+      setTimeout(() => {
+        window.__restoreHeartbeat = {
+          writes,
+          restoreDisabled: document.querySelector('#import-teams').disabled,
+          exportDisabled: document.querySelector('#export-teams').disabled,
+          status: document.querySelector('#backup-status').textContent,
+          mayLeave: window.dispatchEvent(new Event('beforeunload', { cancelable: true })),
+        };
+      }, 0);
+    };
+  }, TEAM_PREFIX);
+  await page.goto('./');
+  const teams = Array.from({ length: 100 }, (_, index) => backupRecord(`bulk-${index}`));
+  await restore(page, { version: 2, teams });
+  await expect(page.locator('#backup-status')).toHaveText('100 imported · 0 skipped · 0 failed.');
+  const heartbeat = await page.evaluate(() => window.__restoreHeartbeat);
+  expect(heartbeat).toMatchObject({ restoreDisabled: true, exportDisabled: true, status: 'Restoring backup…', mayLeave: false });
+  expect(heartbeat.writes).toBeGreaterThan(0);
+  expect(heartbeat.writes).toBeLessThan(teams.length);
+  await expect(page.locator('#import-teams')).toBeEnabled();
+  await expect(page.locator('#export-teams')).toBeEnabled();
+  expect(await page.evaluate(() => window.dispatchEvent(new Event('beforeunload', { cancelable: true })))).toBe(true);
+});
+
+test('remote team bursts redraw once while the active team conflicts immediately', async ({ page, context }) => {
+  await freezeTime(page);
+  await page.goto('./');
+  await newTeam(page, 'Active team');
+  const [active] = await records(page);
+  await openLibrary(page);
+  await page.evaluate(prefix => {
+    const list = document.querySelector('#team-list');
+    const replace = list.replaceChildren.bind(list);
+    window.__libraryRedraws = 0;
+    window.__remoteTeamEvents = 0;
+    list.replaceChildren = (...nodes) => {
+      window.__libraryRedraws += 1;
+      return replace(...nodes);
+    };
+    window.addEventListener('storage', ({ key }) => {
+      if (key?.startsWith(prefix)) window.__remoteTeamEvents += 1;
+    });
+  }, TEAM_PREFIX);
+
+  const other = await context.newPage();
+  await other.goto('./');
+  const teams = Array.from({ length: 20 }, (_, index) => backupRecord(`remote-${index}`));
+  await other.evaluate(({ prefix, records }) => {
+    for (const record of records) localStorage.setItem(prefix + record.id, JSON.stringify(record));
+  }, { prefix: TEAM_PREFIX, records: [{ ...active, note: 'Remote edit' }, ...teams.slice(0, 10)] });
+  await expect(page.locator('#team-conflict')).toBeVisible();
+  await expect.poll(() => page.evaluate(() => window.__remoteTeamEvents)).toBe(11);
+  await page.clock.runFor(60);
+  expect(await page.evaluate(() => window.__libraryRedraws)).toBe(0);
+
+  await other.evaluate(({ prefix, records }) => {
+    for (const record of records) localStorage.setItem(prefix + record.id, JSON.stringify(record));
+  }, { prefix: TEAM_PREFIX, records: teams.slice(10) });
+  await expect.poll(() => page.evaluate(() => window.__remoteTeamEvents)).toBe(21);
+  await page.clock.runFor(40);
+  await expect(page.locator('#team-list > li')).toHaveCount(21);
+  expect(await page.evaluate(() => window.__libraryRedraws)).toBe(1);
+  await other.close();
+});

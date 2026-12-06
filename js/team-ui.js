@@ -1,4 +1,18 @@
-import { TEAM_PREFIX, MAX_BACKUP_BYTES, createTeamStore, validateTeam } from './teams.js';
+import { MAX_BACKUP_BYTES } from './teams.js';
+import { StorageError } from './storage/errors.js';
+
+const LIBRARY_REFRESH_DELAY_MS = 100;
+
+function saveError(error) {
+  switch (error.category) {
+    case 'quota': return 'Browser storage is full. Free up space, then retry or download a backup.';
+    case 'access-blocked': return 'Browser storage access is blocked. Allow access, then retry or download a backup.';
+    case 'unavailable': return 'Browser storage is unavailable. Retry or download a backup.';
+    case 'library-full': return 'Your team library is full. Download a backup and remove an older team.';
+    case 'conflict': return 'This team changed in another tab. Reload it or save your edits as a copy.';
+    default: return error.message;
+  }
+}
 
 function element(tag, text, className) {
   const node = document.createElement(tag);
@@ -15,7 +29,7 @@ function button(text, action) {
 }
 
 /** Team edits belong to the roster, independently of searches and API responses. */
-export function createTeamWorkspace({ root, onSelectionChange, inspectMember, store = createTeamStore() }) {
+export function createTeamWorkspace({ root, onSelectionChange, inspectMember, repository }) {
   if (!root) return null;
   const find = selector => root.querySelector(selector);
   const naming = find('#team-naming');
@@ -24,9 +38,12 @@ export function createTeamWorkspace({ root, onSelectionChange, inspectMember, st
   const noteInput = find('#team-note');
   const notice = find('#team-status');
   const errorMessage = find('#team-error');
+  const backupStatus = find('#backup-status');
   const library = find('#team-list');
   const roster = find('#team-roster');
   const fileInput = find('#team-backup-file');
+  const exportButton = find('#export-teams');
+  const restoreButton = find('#import-teams');
   const rows = new Map();
   const names = new Map();
   let active = null;
@@ -34,8 +51,13 @@ export function createTeamWorkspace({ root, onSelectionChange, inspectMember, st
   let dirty = false;
   let conflicted = false;
   let noteTimer;
+  let libraryRefreshTimer = null;
 
   const showError = message => { errorMessage.textContent = message; };
+  function showBackupStatus(message, failed = false) {
+    backupStatus.classList.toggle('error-text', failed);
+    backupStatus.textContent = message;
+  }
   const memberIndex = number => active?.members.findIndex(member => member.number === number) ?? -1;
 
   function resetRoster() {
@@ -138,7 +160,9 @@ export function createTeamWorkspace({ root, onSelectionChange, inspectMember, st
   }
 
   function renderLibrary() {
-    const result = store.list();
+    clearTimeout(libraryRefreshTimer);
+    libraryRefreshTimer = null;
+    const result = repository.list();
     const focus = document.activeElement;
     const focusId = focus?.dataset.teamId;
     const focusAction = focus?.dataset.teamAction;
@@ -184,16 +208,25 @@ export function createTeamWorkspace({ root, onSelectionChange, inspectMember, st
     }
     notice.textContent = 'Saving…';
     try {
-      active = store.save(active, { expectedRaw: baseline });
-      baseline = JSON.stringify(active);
+      if (baseline === null) {
+        try {
+          const { record, revision } = repository.load(active.id);
+          if (record) throw new StorageError('conflict');
+          baseline = revision;
+        } catch (error) {
+          if (error.category === 'invalid-data') throw new StorageError('conflict');
+          throw error;
+        }
+      }
+      ({ record: active, revision: baseline } = repository.save(active, { expectedRevision: baseline }));
       dirty = false;
       showError('');
       notice.textContent = 'Saved on this device.';
       renderLibrary();
     } catch (error) {
-      conflicted = error.name === 'ConflictError';
+      conflicted = error.category === 'conflict';
       notice.textContent = 'Changes are not saved on this device.';
-      showError(error.message);
+      showError(saveError(error));
     }
     renderEditor();
     return !dirty && !conflicted;
@@ -209,11 +242,11 @@ export function createTeamWorkspace({ root, onSelectionChange, inspectMember, st
   function open(id) {
     if (!canLeave()) return false;
     try {
-      const raw = store.readRaw(id);
-      const record = validateTeam(JSON.parse(raw));
+      const { record, revision } = repository.load(id);
+      if (!record) throw new Error('The saved team no longer exists.');
       resetRoster();
       active = record;
-      baseline = raw;
+      baseline = revision;
       dirty = false;
       conflicted = false;
       naming.hidden = true;
@@ -233,13 +266,16 @@ export function createTeamWorkspace({ root, onSelectionChange, inspectMember, st
     nameInput.select();
   }
 
-  function remove(record) {
-    if (!window.confirm(`Delete “${record.name}” and discard any unsaved edits to it? This cannot be undone without a backup.`)) return;
+  async function remove(record) {
     try {
-      const raw = store.readRaw(record.id);
-      if (active?.id === record.id && raw !== baseline) throw new Error('This team changed in another tab. Reload before deleting it.');
-      store.remove(record.id, { expectedRaw: raw });
-      if (active?.id === record.id) {
+      const { id } = record;
+      const { record: saved, revision } = active?.id === id ? { record, revision: baseline } : repository.load(id);
+      if (!saved) throw new Error('The saved team no longer exists.');
+      if (!window.confirm(`Delete “${saved.name}” and discard any unsaved edits to it? This cannot be undone without a backup.`)) return;
+      // Let the browser process storage updates queued while the dialog was open.
+      await new Promise(resolve => setTimeout(resolve, 0));
+      repository.remove(id, { expectedRevision: revision });
+      if (active?.id === id) {
         clearTimeout(noteTimer);
         resetRoster();
         active = null; baseline = null; dirty = false; conflicted = false;
@@ -254,21 +290,23 @@ export function createTeamWorkspace({ root, onSelectionChange, inspectMember, st
   function download(onlyCurrent = false) {
     persist();
     try {
-      const text = store.exportBackup(active, { onlyCurrent, asCopy: conflicted });
+      const text = repository.exportBackup(active, { onlyCurrent, asCopy: conflicted });
       const url = URL.createObjectURL(new Blob([text], { type: 'application/json' }));
       const link = element('a');
       link.href = url;
       link.download = onlyCurrent ? 'dexpermuter-current-team.json' : 'dexpermuter-teams.json';
       document.body.append(link); link.click(); link.remove();
       setTimeout(() => URL.revokeObjectURL(url), 1000);
-      find('#backup-status').textContent = 'Backup downloaded. Keep this file to restore your teams in another browser.';
-    } catch (error) { showError(error.message); }
+      showBackupStatus('Backup downloaded. Keep this file to restore your teams in another browser.');
+    } catch (error) {
+      showBackupStatus(`Could not download backup. ${error.message}`, true);
+    }
   }
 
   find('#new-team').addEventListener('click', () => {
     if (!canLeave()) return;
     try {
-      const draft = store.create();
+      const draft = repository.create();
       resetRoster(); active = draft; baseline = null; dirty = true; conflicted = false;
       naming.hidden = true;
       persist();
@@ -299,44 +337,67 @@ export function createTeamWorkspace({ root, onSelectionChange, inspectMember, st
   find('#copy-team').addEventListener('click', () => {
     if (!active) return;
     try {
-      active = { ...store.create(active.name), members: active.members, note: active.note, searchContext: active.searchContext };
+      active = { ...repository.create(active.name), members: active.members, note: active.note, searchContext: active.searchContext };
       baseline = null; conflicted = false; dirty = true;
       persist();
     } catch (error) { showError(error.message); }
   });
-  find('#export-teams').addEventListener('click', () => download());
+  exportButton.addEventListener('click', () => download());
   find('#backup-current').addEventListener('click', () => download(true));
-  find('#import-teams').addEventListener('click', () => fileInput.click());
+  restoreButton.addEventListener('click', () => fileInput.click());
   fileInput.addEventListener('change', async () => {
     const file = fileInput.files[0];
-    if (!file) return;
-    persist();
+    if (!file || restoreButton.disabled) return;
+    restoreButton.disabled = true;
+    exportButton.disabled = true;
+    showBackupStatus('Restoring backup…');
     try {
+      persist();
       if (file.size > MAX_BACKUP_BYTES) throw new Error('Choose a JSON backup no larger than 1 MiB.');
-      const report = store.importBackup(await file.text());
-      find('#backup-status').textContent = `${report.imported} imported · ${report.skipped} skipped · ${report.failed} failed.`;
-      if (report.failed) showError(report.errors.join('\n'));
-      else if (!dirty && !conflicted) showError('');
+      const report = await repository.importBackup(await file.text());
+      const summary = `${report.imported} imported · ${report.skipped} skipped · ${report.failed} failed.`;
+      showBackupStatus([summary, ...report.errors].join('\n'), report.failed > 0);
       renderLibrary();
-    } catch (error) { showError(error.message); }
-    finally { fileInput.value = ''; }
-  });
-  window.addEventListener('storage', event => {
-    if (event.storageArea && event.storageArea !== window.localStorage) return;
-    if (event.key !== null && !event.key.startsWith(TEAM_PREFIX)) return;
-    renderLibrary();
-    if (active) {
-      try {
-        if (store.readRaw(active.id) === baseline) return;
-        clearTimeout(noteTimer); conflicted = true;
-        notice.textContent = 'Autosave paused. This team changed in another tab.';
-        showError('Reload the saved team or save your current edits as a copy.');
-        renderEditor();
-      } catch (error) { showError(error.message); }
+    } catch (error) {
+      showBackupStatus(`Could not restore backup. ${error.message}`, true);
+    } finally {
+      fileInput.value = '';
+      restoreButton.disabled = false;
+      exportButton.disabled = false;
     }
   });
-  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') persist(); });
-  window.addEventListener('beforeunload', event => { persist(); if (dirty || conflicted) { event.preventDefault(); event.returnValue = ''; } });
+  repository.subscribe(({ id }) => {
+    libraryRefreshTimer ??= setTimeout(renderLibrary, LIBRARY_REFRESH_DELAY_MS);
+    if (!active || (id !== null && id !== active.id)) return;
+    try {
+      if (baseline !== null) {
+        repository.assertRevision(active.id, { expectedRevision: baseline });
+        return;
+      }
+      if (!repository.load(active.id).record) return;
+    } catch (error) {
+      if (error.category !== 'conflict' && error.category !== 'invalid-data') {
+        showError(error.message);
+        return;
+      }
+    }
+    clearTimeout(noteTimer);
+    conflicted = true;
+    notice.textContent = 'Autosave paused. This team changed in another tab.';
+    showError('Reload the saved team or save your current edits as a copy.');
+    renderEditor();
+  });
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') persist();
+    else if (libraryRefreshTimer !== null) renderLibrary();
+  });
+  window.addEventListener('beforeunload', event => {
+    persist();
+    if (dirty || conflicted || restoreButton.disabled) {
+      event.preventDefault();
+      event.returnValue = '';
+    }
+  });
   renderLibrary(); renderEditor();
 
   return {
@@ -344,7 +405,7 @@ export function createTeamWorkspace({ root, onSelectionChange, inspectMember, st
     rememberPokemon(data) { names.set(data.number, data.name); renderRoster(); },
     toggle(number) {
       try {
-        if (!active) { active = store.create(); baseline = null; }
+        if (!active) { active = repository.create(); baseline = null; }
         const index = memberIndex(number);
         if (index >= 0) active.members.splice(index, 1);
         else active.members.push({ number, name: names.get(number)?.slice(0, 200) || null });
