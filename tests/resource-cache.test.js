@@ -289,6 +289,44 @@ test('a late legacy transfer cannot replace a newer in-memory write', async () =
   assert.equal(cache.peek(url(1)).revision, 'local');
 });
 
+for (const race of ['none', 'persistent', 'local']) {
+  test(`legacy transfer compares an older persistent record before replacement (${race})`, async () => {
+    let stored = record(1);
+    const staged = record(1, { revision: 'legacy', savedAt: 150, expiresAt: 150 + TTL, lastAccessed: 150 });
+    const replacement = record(1, { revision: 'replacement', savedAt: 160, expiresAt: 160 + TTL, lastAccessed: 160 });
+    const readStarted = Promise.withResolvers();
+    const comparison = Promise.withResolvers();
+    const writes = [];
+    const backend = adapter({
+      get: () => { readStarted.resolve(); return comparison.promise; },
+      put: async (value, { ifRevision, signal }) => {
+        assert.ok(signal instanceof AbortSignal);
+        writes.push(ifRevision);
+        if (ifRevision === 'initial-1' && race === 'persistent') stored = replacement;
+        if (ifRevision !== undefined && ifRevision !== stored.revision) return { status: 'skipped' };
+        stored = value;
+        return { status: 'stored' };
+      },
+    });
+    const { cache, setTime } = fixture({ adapter: backend });
+    setTime(200);
+    assert.ok(cache.stageLegacy(staged));
+    const snapshot = cache.settled();
+    await readStarted.promise;
+    const observed = stored;
+    if (race === 'local') await cache.put(replacement);
+    comparison.resolve(observed);
+    await snapshot;
+    assert.deepEqual(writes, [null, race === 'local' ? undefined : 'initial-1']);
+    await cache.close();
+    const { cache: reopened } = fixture({ now: () => 200, adapter: { ...backend, get: async () => stored } });
+    const result = await reopened.get(url(1));
+    assert.equal(result.revision, race === 'none' ? 'legacy' : 'replacement');
+    assert.equal(result.expiresAt, race === 'none' ? staged.expiresAt : replacement.expiresAt);
+    await reopened.settled();
+  });
+}
+
 test('write deadline allows open, quota cleanup and a single retry', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const steps = [];
@@ -339,13 +377,15 @@ for (const operation of ['put', 'remove']) {
   });
 }
 
-for (const replace of [false, true]) {
-  test(`a cold hit tracks a nonblocking conditional touch (${replace ? 'replaced' : 'same revision'})`, async () => {
+for (const [overlap, replace] of [[false, false], [false, true], [true, false], [true, true]]) {
+  test(`a cold hit tracks a nonblocking conditional touch (${overlap ? 'overlapping' : 'single'}, ${replace ? 'replaced' : 'same revision'})`, async () => {
+    const firstRead = Promise.withResolvers();
     const read = Promise.withResolvers();
     const commit = Promise.withResolvers();
     let stored = record(1);
-    const { cache, setTime } = fixture({ maxBytes: 0, adapter: adapter({
-      get: () => read.promise,
+    let reads = 0;
+    const { cache, setTime } = fixture({ maxBytes: overlap ? 1024 : 0, adapter: adapter({
+      get: () => overlap && reads++ === 0 ? firstRead.promise : read.promise,
       put: async (value, { ifRevision, signal }) => {
         assert.ok(signal instanceof AbortSignal);
         await commit.promise;
@@ -354,10 +394,15 @@ for (const replace of [false, true]) {
         return { status: 'stored' };
       },
     }) });
-    setTime(150);
+    const first = overlap ? cache.get(url(1)) : null;
     const result = cache.get(url(1));
     let settled = false;
     const snapshot = cache.settled().then(() => { settled = true; });
+    if (first) {
+      firstRead.resolve(stored);
+      assert.equal((await first).lastAccessed, 100);
+    }
+    setTime(150);
     read.resolve(stored);
     assert.equal((await result).lastAccessed, 150);
     await new Promise(resolve => setImmediate(resolve));

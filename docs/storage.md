@@ -63,7 +63,7 @@ diagnostic callback and policy limits; Node tests need no browser installation.
 | `get(url,{signal})` | Async memory/persistent lookup; validate schema, age and payload before admission. Failures become misses; caller cancellation remains `AbortError`. Storage work consumes no network slot. |
 | `put(record,{ifRevision})` | Bounded write/admission returning `{status:'stored'|'memory'|'skipped'}`. `stored` means transaction **complete**, not request success. If specified, `ifRevision:null` means insert only if absent; a string means replace only that revision. Conditions apply consistently in memory and persistence. |
 | `remove(url,{ifRevision})` | Bounded conditional delete; `true` only if deleted. A stale revision or failed delete returns `false`, with sanitized diagnostics for failures. |
-| `stageLegacy(record)` | Synchronously admit eligible legacy data for quota recovery without replacing equally fresh or fresher memory. Return whether reusable memory admitted it and queue an insert-only transfer. If the adapter declines the insert, a fresher valid persistent copy may replace the still-current staged revision. |
+| `stageLegacy(record)` | Synchronously admit eligible legacy data for quota recovery without replacing equally fresh or fresher memory. Return whether reusable memory admitted it and queue a guarded transfer. |
 | `retain(urls)` / `release(token)` | Acquire an opaque lease and release idempotently. Active core responses are protected as temporary working data until `getPokemon` completes/aborts, including newly fetched oversized responses. Leases do not extend TTL. |
 | `settled()` | Wait for operations accepted before the call, including queued touches/transfers. Later work does not prolong the snapshot. All waits are bounded. |
 | `close()` | Stop accepting work, release leases/listeners, bound settlement and close adapters. Repeated calls are harmless; later peeks/gets miss, writes skip, removes return false. Late opens must be closed. |
@@ -73,6 +73,11 @@ checks any known live memory revision and, while persistence is healthy, publish
 the change to memory only after the adapter confirms it. A backend failure falls
 back to checking the current memory revision. An adapter returns `skipped` for a
 rejected write and rejects its promise for operational failure.
+
+Legacy transfers first try an insert-only write. After a declined insert, a still
+fresh staged record may replace an older persistent record once, using its observed
+revision, if no local mutation superseded the staging. A fresher persistent copy
+may replace the still-current staged revision in memory.
 
 The adapter treats a `put` whose `ifRevision` equals the record's revision as a
 touch. It may advance recency and update its byte estimate only for that same live

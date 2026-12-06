@@ -22,7 +22,7 @@
  * @property {(url: string) => CacheRecord|null} peek Synchronous; no I/O or promises.
  * @property {(url: string, options?: {signal?: AbortSignal}) => Promise<CacheRecord|null>} get
  * @property {(record: CacheRecord, options?: {ifRevision?: string|null}) => Promise<CacheWriteResult>} put
- * @property {(record: CacheRecord) => boolean} stageLegacy Synchronously admit reusable legacy data and queue an insert-only transfer.
+ * @property {(record: CacheRecord) => boolean} stageLegacy Synchronously admit reusable legacy data and queue a revision-guarded transfer.
  * @property {(url: string, options?: {ifRevision?: string}) => Promise<boolean>} remove
  * @property {(urls: string[]) => RetentionToken} retain Protect core data until release.
  * @property {(token: RetentionToken) => void} release Idempotent; unknown tokens ignored.

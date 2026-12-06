@@ -238,7 +238,12 @@ export function createResourceCache({
       }
       // A concurrent warm access may already have populated memory while this read ran.
       const existing = peek(url);
-      if (existing) return existing;
+      if (existing) {
+        if (existing.lastAccessed > record.lastAccessed || existing.revision !== record.revision) {
+          followUp(touch(existing));
+        }
+        return existing;
+      }
       const updated = accessed(record, time);
       admit(updated, time);
       if (updated !== record) followUp(touch(updated));
@@ -307,7 +312,11 @@ export function createResourceCache({
       if (closed || state.latest !== mutation) return;
       const readAt = now();
       const stored = prepare(value, url, readAt);
-      if (stored && stored.savedAt > record.savedAt && current(url, readAt)?.revision === record.revision) {
+      if (!stored) return;
+      if (stored.savedAt < record.savedAt && stored.revision !== record.revision && fresh(record, readAt)) {
+        await run('write', (backend, signal) =>
+          backend.put(record, { ifRevision: stored.revision, signal }));
+      } else if (stored.savedAt > record.savedAt && current(url, readAt)?.revision === record.revision) {
         admit(stored, readAt);
       }
     });
