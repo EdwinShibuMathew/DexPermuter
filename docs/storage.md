@@ -63,7 +63,8 @@ diagnostic callback and policy limits; Node tests need no browser installation.
 | `get(url,{signal})` | Async memory/persistent lookup; validate schema, age and payload before admission. Failures become misses; caller cancellation remains `AbortError`. Storage work consumes no network slot. |
 | `put(record,{ifRevision})` | Bounded write/admission returning `{status:'stored'|'memory'|'skipped'}`. `stored` means transaction **complete**, not request success. If specified, `ifRevision:null` means insert only if absent; a string means replace only that revision. Conditions apply consistently in memory and persistence. |
 | `remove(url,{ifRevision})` | Bounded conditional delete; `true` only if deleted. A stale revision or failed delete returns `false`, with sanitized diagnostics for failures. |
-| `stageLegacy(record)` | Synchronously admit eligible legacy data for quota recovery without replacing equally fresh or fresher memory. Return whether reusable memory admitted it and queue a guarded transfer. |
+| `stageLegacy(record, {transfer})` | Synchronously admit eligible legacy data without replacing equally fresh or fresher memory. Return whether reusable memory admitted it. By default, queue a guarded transfer for every valid candidate regardless of memory admission. The migration bridge passes `transfer: false`. |
+| `migrateLegacy(record)` | Confirm a committed or equally fresh or fresher persistent copy. If persistence is unavailable, confirm an equally fresh or fresher reusable memory copy. Return `false` when neither is confirmed. |
 | `retain(urls)` / `release(token)` | Acquire an opaque lease and release idempotently. Active core responses are protected as temporary working data until `getPokemon` completes/aborts, including newly fetched oversized responses. Leases do not extend TTL. |
 | `settled()` | Wait for operations accepted before the call, including queued touches/transfers. Later work does not prolong the snapshot. All waits are bounded. |
 | `close()` | Stop accepting work, release leases/listeners, bound settlement and close adapters. Repeated calls are harmless; later peeks/gets miss, writes skip, removes return false. Late opens must be closed. |
@@ -77,7 +78,14 @@ rejected write and rejects its promise for operational failure.
 Legacy transfers first try an insert-only write. After a declined insert, a still
 fresh staged record may replace an older persistent record once, using its observed
 revision, if no local mutation superseded the staging. A fresher persistent copy
-may replace the still-current staged revision in memory.
+may replace the still-current staged revision in memory. A legacy insert waits for
+pending conditional mutations on its URL. A committed write or delete supersedes
+the transfer, and a revision mismatch leaves it eligible. Recovery defers memory
+admission for a candidate captured during a pending conditional mutation. A mutation
+accepted after a transfer owns any recovery continuation it delays and reserves
+its queue position at the mutation's acceptance order. Earlier settlement
+snapshots can finish while the mutation is pending. Startup leaves
+the legacy key eligible for another sweep in this case.
 
 The adapter treats a `put` whose `ifRevision` equals the record's revision as a
 touch. It may advance recency and update its byte estimate only for that same live
@@ -166,22 +174,34 @@ credentials or fragment. Include generic families and query URLs. Preserve team
 keys, other apps, future versions, unknown suffixes and noncanonical keys. This
 tightens current broad-prefix pruning; never reuse that pruning function wholesale.
 
-Snapshot keys, process bounded batches and yield between batches. Validate envelope,
-payload, original timestamp and budget eligibility. Preserve savedAt/expiry; initialize
-lastAccessed to savedAt. When persistence works, commit eligible records before
-conditionally removing an unchanged raw legacy value. With persistence unavailable,
-stage eligible records in bounded memory before cleanup. Expired/invalid or oversized
-owned entries may be discarded. Do not persist a completion marker or renew TTL.
-Interrupted/repeated migration must be safe; re-read before deletion so an old tab's
-rewrite is preserved. Cross-store migration cannot be atomic with an old tab.
+The legacy service yields before scanning, snapshots owned keys, and yields
+between batches of 16. Concurrent calls share the in-flight sweep. It validates
+the envelope, payload and original timestamp, preserves savedAt and expiry, and
+initializes lastAccessed to savedAt. It removes invalid or expired owned entries.
+Valid entries require confirmation from the cache facade before removal. A budget
+rejection or lost revision race leaves the old key for a later sweep. During the
+sweep, the synchronous bridge can warm a requested URL in memory. The sweep owns
+its persistent transfer and deletion. An abort stops the sweep without deleting
+the key for an in-flight transfer.
 
-Inject a synchronous `LegacyRecovery` hook into team storage; keep it inert until
-the migration/API integration PR. On actual team quota failure, stage eligible
-entries synchronously in memory, queue bounded persistence transfers, and remove
-only owned disposable keys to prioritize team saving. Recheck the expected team
-revision after recovery and retry the save once. Other team failures do not trigger
-cleanup. Do not block unload saves on asynchronous IndexedDB work. A page closing
-during emergency transfer can lose disposable cache entries; user teams take priority.
+Every removal compares the current raw value to the captured bytes immediately
+before deletion. This preserves rewrites observed before comparison. Web Storage
+provides no atomic compare-and-delete across tabs, so a rewrite between comparison
+and deletion can still be lost. There is no completion marker and TTL is never
+renewed. Once confirmed in a bounded tier, migrated cache data is subject to that
+tier's ordinary eviction policy.
+
+The team adapter accepts the service's synchronous recovery hook. On actual team
+quota failure, recovery takes a fresh snapshot, stages eligible entries in bounded
+memory, queues guarded transfers, and removes only owned disposable keys.
+Transfers share one asynchronous queue per facade. Each dispatch starts its own
+watchdog and uses the persistent budget independently of memory admission. The
+facade tracks accepted transfers in settlement snapshots. Recovery can remove an
+entry even when neither cache tier can retain it. The team adapter rechecks the
+expected revision and retries once. A page closing during emergency
+transfer can lose disposable cache entries. Other team failures do not trigger
+cleanup. Production keeps both startup migration and team recovery inactive
+until the separately reviewed activation release.
 
 ## Baselines and measurement limits
 

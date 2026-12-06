@@ -40,6 +40,8 @@ export function createResourceCache({
   let closed = false;
   let adapterClosePromise;
   let closePromise;
+  const recoveryQueue = [];
+  let drainingRecovery = false;
 
   function report(operation, backend, error) {
     try { onDiagnostic?.(storageDiagnostic(operation, backend, error)); } catch { /* Diagnostics are optional. */ }
@@ -232,6 +234,17 @@ export function createResourceCache({
     return condition === undefined || (record?.revision ?? null) === condition;
   }
 
+  async function trackConditionalMutation(state, order, operation, followUp) {
+    const operations = state.conditionalMutations ??= new Set();
+    const mutation = { order, operation, followUp };
+    operations.add(mutation);
+    try {
+      return await operation;
+    } finally {
+      operations.delete(mutation);
+    }
+  }
+
   /** @returns {Promise<CacheWriteResult>} */
   async function put(value, { ifRevision } = {}) {
     if (closed) return { status: 'skipped' };
@@ -244,7 +257,7 @@ export function createResourceCache({
     }
     const previous = current(url, time);
     if (previous && !matches(previous, ifRevision)) return { status: 'skipped' };
-    return track(url, async state => {
+    return track(url, async (state, followUp) => {
       const mutation = ++nextMutation;
       let admitted = false;
       const publish = () => {
@@ -259,52 +272,170 @@ export function createResourceCache({
         if (ifRevision !== undefined && matches(previous, ifRevision)) publish();
         return { status: admitted ? 'memory' : 'skipped' };
       }
-      const result = await run('write', (backend, signal) => backend.put(record, { ifRevision, signal }));
-      if (result?.status === 'stored' || (result === undefined && matches(current(url, now()), ifRevision))) {
-        if (ifRevision !== undefined) publish();
-      }
-      return { status: result?.status === 'stored' ? 'stored' : admitted ? 'memory' : 'skipped' };
+      const operation = run('write', (backend, signal) =>
+        backend.put(record, { ifRevision, signal })).then(result => {
+        const stored = result?.status === 'stored';
+        if (ifRevision !== undefined) {
+          if (stored) state.confirmedMutation = mutation;
+          if (stored || (result === undefined && matches(current(url, now()), ifRevision))) {
+            publish();
+          }
+        }
+        return { status: stored ? 'stored' : admitted ? 'memory' : 'skipped' };
+      });
+      return ifRevision === undefined ? operation : trackConditionalMutation(state, mutation, operation, followUp);
     });
   }
 
-  function stageLegacy(value) {
+  // undefined means persistence is unavailable; null means it did not confirm a copy.
+  async function transferLegacy(record, state, isCurrent, { order, onReady, onLaterMutation }) {
+    function deferToLaterMutation() {
+      if (!state.conditionalMutations?.size) return false;
+      const later = [...state.conditionalMutations].findLast(mutation => mutation.order > order);
+      if (!later) return false;
+      onLaterMutation?.(later);
+      return true;
+    }
+
+    // A transfer must observe conditional mutations before submitting storage work.
+    while (isCurrent() && state.conditionalMutations?.size) {
+      if (deferToLaterMutation()) return null;
+      await Promise.allSettled([...state.conditionalMutations].map(mutation => mutation.operation));
+    }
+    const start = now();
+    if (!isCurrent() || !fresh(record, start)) return null;
+    onReady?.(start);
+    const { url } = record;
+    const insert = await run('write', (backend, signal) =>
+      backend.put(record, { ifRevision: null, signal }));
+    if (!isCurrent()) return null;
+    if (insert?.status === 'stored') return record;
+    if (!insert) return undefined;
+    if (deferToLaterMutation()) return null;
+
+    const value = await run('read', (backend, signal) => backend.get(url, { signal }));
+    if (!isCurrent()) return null;
+    if (!persistent) return undefined;
+    const time = now();
+    const stored = prepare(value, url, time);
+    if (!stored) return null;
+    if (stored.savedAt >= record.savedAt) return stored;
+    if (!fresh(record, time) || stored.revision === record.revision || deferToLaterMutation()) return null;
+    const replacement = await run('write', (backend, signal) =>
+      backend.put(record, { ifRevision: stored.revision, signal }));
+    if (!isCurrent()) return null;
+    return replacement?.status === 'stored' ? record : replacement ? null : undefined;
+  }
+
+  async function drainRecovery() {
+    while (recoveryQueue.length) {
+      const job = recoveryQueue.shift();
+      try {
+        await job.run();
+        job.resolve();
+      } catch (error) {
+        job.reject(error);
+      }
+    }
+    drainingRecovery = false;
+  }
+
+  function scheduleRecovery(order, run) {
+    return new Promise((resolve, reject) => {
+      const job = { order, run, resolve, reject };
+      if (!recoveryQueue.length || recoveryQueue.at(-1).order <= order) {
+        recoveryQueue.push(job);
+      } else {
+        const index = recoveryQueue.findIndex(queued => queued.order > order);
+        recoveryQueue.splice(index, 0, job);
+      }
+      if (!drainingRecovery) {
+        drainingRecovery = true;
+        queueMicrotask(() => { void drainRecovery(); });
+      }
+    });
+  }
+
+  function stageLegacy(value, { transfer = true } = {}) {
     if (closed) return false;
     const time = now();
     const url = value?.url;
     const record = isCanonicalCacheUrl(url) && prepare(value, url, time);
-    if (!record || record.estimatedBytes > maxBytes || maxEntries === 0 ||
-        (current(url, time)?.savedAt ?? -1) >= record.savedAt) return false;
+    if (!record) return false;
 
-    let admitted = false;
-    void track(url, async state => {
-      admitted = admit(record, time);
-      if (!admitted) return;
-      const mutation = ++nextMutation;
-      state.latest = mutation;
-      const result = await run('write', (backend, signal) =>
-        backend.put(record, { ifRevision: null, signal }));
-      if (result?.status !== 'skipped' || state.latest !== mutation || closed) return;
-
-      const value = await run('read', (backend, signal) => backend.get(url, { signal }));
-      if (closed || state.latest !== mutation) return;
-      const readAt = now();
-      const stored = prepare(value, url, readAt);
-      if (!stored) return;
-      if (stored.savedAt < record.savedAt && stored.revision !== record.revision && fresh(record, readAt)) {
-        await run('write', (backend, signal) =>
-          backend.put(record, { ifRevision: stored.revision, signal }));
-      } else if (stored.savedAt > record.savedAt && current(url, readAt)?.revision === record.revision) {
-        admit(stored, readAt);
-      }
-    });
+    const tryAdmit = time => record.estimatedBytes <= maxBytes && maxEntries > 0 &&
+      (current(url, time)?.savedAt ?? -1) < record.savedAt && admit(record, time);
+    const deferAdmission = transfer && mutations.get(url)?.conditionalMutations?.size > 0;
+    const admitted = !deferAdmission && tryAdmit(time);
+    if (transfer && (admitted || persistent || deferAdmission)) {
+      void track(url, state => {
+        const order = ++nextMutation;
+        if (admitted) state.latest = order;
+        if (!persistent && !deferAdmission) return Promise.resolve();
+        let revision = state.latest;
+        const confirmed = state.confirmedMutation;
+        const isCurrent = () => !closed && state.latest === revision && state.confirmedMutation === confirmed;
+        async function runRecovery(order) {
+          if (!persistent && !deferAdmission) return;
+          const stored = await transferLegacy(record, state, isCurrent, {
+            order,
+            onReady(time) {
+              if (deferAdmission && tryAdmit(time)) revision = state.latest = ++nextMutation;
+            },
+            onLaterMutation(later) {
+              // Reserve at the mutation's order before later transfers can dispatch.
+              later.followUp(scheduleRecovery(later.order, async () => {
+                if (!isCurrent()) return;
+                await later.operation;
+                if (isCurrent()) await runRecovery(later.order);
+              }));
+            },
+          });
+          const readAt = now();
+          if (isCurrent() && stored?.savedAt > record.savedAt &&
+              fresh(stored, readAt) && current(url, readAt)?.revision === record.revision) {
+            admit(stored, readAt);
+          }
+        }
+        // Register now for settlement, but start the watchdog only at dispatch.
+        return scheduleRecovery(order, () => runRecovery(order));
+      });
+    }
     return admitted;
+  }
+
+  async function migrateLegacy(value) {
+    if (closed) return false;
+    const url = value?.url;
+    const record = isCanonicalCacheUrl(url) && prepare(value, url, now());
+    if (!record) return false;
+    return track(url, async state => {
+      const order = ++nextMutation;
+      const revision = state.latest;
+      const confirmed = state.confirmedMutation;
+      const isCurrent = () => !closed && state.latest === revision && state.confirmedMutation === confirmed;
+      const stored = persistent || state.conditionalMutations?.size
+        ? await transferLegacy(record, state, isCurrent, { order }) : undefined;
+      if (!isCurrent()) return false;
+      const time = now();
+      const existing = current(url, time);
+      if (stored) {
+        // A synchronous bridge may have warmed memory with the older legacy copy.
+        if (existing && stored.savedAt > existing.savedAt && fresh(stored, time)) admit(stored, time);
+        return true;
+      }
+      if (stored === null) return false;
+      if (existing && existing.savedAt >= record.savedAt) return memory.has(url);
+      return fresh(record, time) && record.estimatedBytes <= maxBytes &&
+        maxEntries > 0 && admit(record, time);
+    });
   }
 
   async function remove(url, { ifRevision } = {}) {
     if (closed || !isCanonicalCacheUrl(url)) return false;
     const previous = current(url, now());
     if (previous && !matches(previous, ifRevision)) return false;
-    return track(url, async state => {
+    return track(url, async (state, followUp) => {
       const mutation = ++nextMutation;
       let deleted = false;
       const discard = () => {
@@ -322,10 +453,15 @@ export function createResourceCache({
         if (ifRevision !== undefined && matches(previous, ifRevision)) discard();
         return deleted;
       }
-      const result = await run('remove', (backend, signal) => backend.remove(url, { ifRevision, signal }));
-      if (ifRevision !== undefined &&
-          (result === true || (result === undefined && matches(current(url, now()), ifRevision)))) discard();
-      return result === true || deleted;
+      const operation = run('remove', (backend, signal) =>
+        backend.remove(url, { ifRevision, signal })).then(result => {
+        if (ifRevision !== undefined) {
+          if (result === true) state.confirmedMutation = mutation;
+          if (result === true || (result === undefined && matches(current(url, now()), ifRevision))) discard();
+        }
+        return result === true || deleted;
+      });
+      return ifRevision === undefined ? operation : trackConditionalMutation(state, mutation, operation, followUp);
     });
   }
 
@@ -380,5 +516,5 @@ export function createResourceCache({
     return closePromise;
   }
 
-  return { peek, get, put, stageLegacy, remove, retain, release, settled, close };
+  return { peek, get, put, stageLegacy, migrateLegacy, remove, retain, release, settled, close };
 }

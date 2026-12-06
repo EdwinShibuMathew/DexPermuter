@@ -499,3 +499,285 @@ test('close is idempotent and bounded, and late reads cannot publish', async () 
   assert.equal(await cache.remove(url(1)), false);
   assert.deepEqual(events, [{ operation: 'close', backend: 'indexeddb', category: 'timeout' }]);
 });
+
+for (const timing of ['queued first', 'staged during delete', 'startup migration']) {
+  for (const matched of [true, false]) {
+    test(`legacy transfer respects a pending conditional delete (${timing}, ${matched ? 'matched' : 'mismatch'})`, { timeout: 2000 }, async () => {
+      const first = Promise.withResolvers();
+      const finishDelete = Promise.withResolvers();
+      let stored = record(2, { revision: 'disk' });
+      const legacy = record(2, { revision: 'legacy', savedAt: 110, lastAccessed: 110, expiresAt: 110 + TTL });
+      const writes = [];
+      const { cache, setTime } = fixture({
+        maxEntries: timing === 'queued first' ? 0 : 1,
+        adapter: adapter({
+          put: async (value, { ifRevision }) => {
+            if (value.url === url(1)) return first.promise;
+            writes.push(ifRevision);
+            if ((stored?.revision ?? null) !== ifRevision) return { status: 'skipped' };
+            stored = value;
+            return { status: 'stored' };
+          },
+          remove: async (_url, { ifRevision }) => {
+            await finishDelete.promise;
+            if (stored?.revision !== ifRevision) return false;
+            stored = null;
+            return true;
+          },
+          get: async () => stored,
+        }),
+      });
+      setTime(120);
+      if (timing === 'queued first') {
+        cache.stageLegacy(record(1));
+        assert.equal(cache.stageLegacy(legacy), false);
+      }
+      const deletion = cache.remove(url(2), { ifRevision: matched ? 'disk' : 'unknown' });
+      if (timing === 'staged during delete') assert.equal(cache.stageLegacy(legacy), false);
+      const migration = timing === 'startup migration' ? cache.migrateLegacy(legacy) : null;
+      try {
+        first.resolve({ status: 'stored' });
+        await new Promise(resolve => setImmediate(resolve));
+        assert.deepEqual(writes, []);
+        assert.equal(cache.peek(url(2)), null);
+        finishDelete.resolve();
+        assert.equal(await deletion, matched);
+        if (migration) assert.equal(await migration, !matched);
+        await cache.settled();
+        assert.deepEqual(writes, matched ? [] : [null, 'disk']);
+        assert.equal(stored?.revision, matched ? undefined : 'legacy');
+        assert.equal(cache.peek(url(2))?.revision, !matched && timing === 'staged during delete' ? 'legacy' : undefined);
+      } finally {
+        first.resolve({ status: 'stored' });
+        finishDelete.resolve();
+        await cache.close();
+      }
+    });
+  }
+}
+
+for (const phase of ['queued insert', 'declined insert', 'comparison read']) {
+  for (const matched of [false, true]) {
+    test(`settlement hands recovery to a later conditional delete (${phase}, ${matched ? 'matched' : 'mismatch'})`, { timeout: 2000 }, async () => {
+      const earlierStarted = Promise.withResolvers();
+      const finishEarlier = Promise.withResolvers();
+      const finishDelete = Promise.withResolvers();
+      const resumed = Promise.withResolvers();
+      const finishRecovery = Promise.withResolvers();
+      const calls = [];
+      const { cache, setTime } = fixture({
+        maxEntries: 0,
+        adapter: adapter({
+          put(value, { ifRevision }) {
+            calls.push(['put', value.url, ifRevision]);
+            if (value.url === url(1) || (phase === 'declined insert' && calls.length === 1)) {
+              earlierStarted.resolve();
+              return finishEarlier.promise;
+            }
+            if (phase === 'comparison read' && calls.length === 1) return Promise.resolve({ status: 'skipped' });
+            resumed.resolve();
+            return finishRecovery.promise;
+          },
+          async get() {
+            calls.push(['get']);
+            earlierStarted.resolve();
+            await finishEarlier.promise;
+            return record(2, { revision: 'disk' });
+          },
+          remove: () => finishDelete.promise,
+        }),
+      });
+      setTime(120);
+      if (phase === 'queued insert') cache.stageLegacy(record(1));
+      cache.stageLegacy(record(2, { revision: 'legacy', savedAt: 110, lastAccessed: 110, expiresAt: 110 + TTL }));
+      await earlierStarted.promise;
+      let earlierDone = false;
+      let laterDone = false;
+      const earlier = cache.settled().then(() => { earlierDone = true; });
+      const deletion = cache.remove(url(2), { ifRevision: matched ? 'disk' : 'stale' });
+      const later = cache.settled().then(() => { laterDone = true; });
+      const before = [...calls];
+      try {
+        finishEarlier.resolve({ status: phase === 'declined insert' ? 'skipped' : 'stored' });
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(earlierDone, true);
+        assert.equal(laterDone, false);
+        assert.deepEqual(calls, before);
+
+        finishDelete.resolve(matched);
+        assert.equal(await deletion, matched);
+        if (!matched) {
+          await resumed.promise;
+          assert.equal(laterDone, false);
+          assert.deepEqual(calls, [...before, ['put', url(2), null]]);
+          finishRecovery.resolve({ status: 'stored' });
+        }
+        await Promise.all([earlier, later]);
+        if (matched) assert.deepEqual(calls, before);
+      } finally {
+        finishEarlier.resolve({ status: 'stored' });
+        finishDelete.resolve(false);
+        finishRecovery.resolve({ status: 'stored' });
+        await cache.close();
+      }
+    });
+  }
+}
+
+test('startup migration can leave the legacy key eligible when a newer delete arrives', { timeout: 2000 }, async () => {
+  const deletes = [Promise.withResolvers(), Promise.withResolvers()];
+  let removes = 0;
+  let writes = 0;
+  const { cache } = fixture({ adapter: adapter({
+    remove: () => deletes[removes++].promise,
+    put: async () => { writes += 1; return { status: 'stored' }; },
+  }) });
+  const firstDelete = cache.remove(url(1), { ifRevision: 'stale-1' });
+  const migration = cache.migrateLegacy(record(1));
+  let settled = false;
+  const snapshot = cache.settled().then(() => { settled = true; });
+  const secondDelete = cache.remove(url(1), { ifRevision: 'stale-2' });
+  try {
+    deletes[0].resolve(false);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(settled, true);
+    assert.equal(await migration, false);
+    assert.equal(writes, 0);
+  } finally {
+    deletes[0].resolve(false);
+    deletes[1].resolve(false);
+    await Promise.all([firstDelete, secondDelete, snapshot]);
+    await cache.close();
+  }
+});
+
+for (const timing of ['before handoff', 'after handoff']) {
+  for (const matched of [false, true]) {
+    test(`deferred recovery reserves its position (${timing}, ${matched ? 'matched' : 'mismatch'})`, { timeout: 2000 }, async () => {
+      const finishFirst = Promise.withResolvers();
+      const finishDelete = Promise.withResolvers();
+      const laterStarted = Promise.withResolvers();
+      const finishLater = Promise.withResolvers();
+      const writes = [];
+      const { cache } = fixture({
+        maxEntries: 0,
+        adapter: adapter({
+          async put(value) {
+            writes.push(value.url);
+            if (value.url === url(1)) await finishFirst.promise;
+            if (value.url === url(3)) {
+              laterStarted.resolve();
+              await finishLater.promise;
+            }
+            return { status: 'stored' };
+          },
+          remove: () => finishDelete.promise,
+        }),
+      });
+      cache.stageLegacy(record(1));
+      cache.stageLegacy(record(2));
+      const deletion = cache.remove(url(2), { ifRevision: 'disk' });
+      let settled = false;
+      const snapshot = cache.settled().then(() => { settled = true; });
+      try {
+        if (timing === 'before handoff') cache.stageLegacy(record(3));
+        finishFirst.resolve();
+        await new Promise(resolve => setImmediate(resolve));
+        if (timing === 'after handoff') cache.stageLegacy(record(3));
+        await new Promise(resolve => setImmediate(resolve));
+        assert.deepEqual(writes, [url(1)]);
+        assert.equal(settled, false);
+
+        finishDelete.resolve(matched);
+        assert.equal(await deletion, matched);
+        await laterStarted.promise;
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(settled, true);
+        assert.deepEqual(writes, matched ? [url(1), url(3)] : [url(1), url(2), url(3)]);
+      } finally {
+        finishFirst.resolve();
+        finishDelete.resolve(matched);
+        finishLater.resolve();
+        await snapshot;
+        await cache.close();
+      }
+    });
+  }
+}
+
+for (const matched of [false, true]) {
+  test(`recovery preserves settlement order across a later conditional write (${matched ? 'matched' : 'mismatch'})`, { timeout: 2000 }, async () => {
+    const finishFirst = Promise.withResolvers();
+    const finishConditional = Promise.withResolvers();
+    const finishLater = Promise.withResolvers();
+    const laterStarted = Promise.withResolvers();
+    const submitted = [];
+    const { cache } = fixture({
+      maxEntries: 0,
+      adapter: adapter({
+        async put(value) {
+          submitted.push(value.revision);
+          if (value.url === url(1)) await finishFirst.promise;
+          if (value.revision === 'conditional') return finishConditional.promise;
+          if (value.url === url(3)) {
+            laterStarted.resolve();
+            await finishLater.promise;
+          }
+          return { status: 'stored' };
+        },
+      }),
+    });
+    cache.stageLegacy(record(1));
+    cache.stageLegacy(record(2, { revision: 'legacy' }));
+    let earlierDone = false;
+    let includingWriteDone = false;
+    const earlier = cache.settled().then(() => { earlierDone = true; });
+    const write = cache.put(record(2, { revision: 'conditional' }), { ifRevision: matched ? null : 'stale' });
+    const includingWrite = cache.settled().then(() => { includingWriteDone = true; });
+    cache.stageLegacy(record(3));
+    const status = matched ? 'stored' : 'skipped';
+    try {
+      finishFirst.resolve();
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(earlierDone, true);
+      assert.equal(includingWriteDone, false);
+      assert.deepEqual(submitted, ['conditional', 'initial-1']);
+
+      finishConditional.resolve({ status });
+      assert.deepEqual(await write, { status });
+      await laterStarted.promise;
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(includingWriteDone, true);
+      assert.deepEqual(submitted, matched
+        ? ['conditional', 'initial-1', 'initial-3']
+        : ['conditional', 'initial-1', 'legacy', 'initial-3']);
+    } finally {
+      finishFirst.resolve();
+      finishConditional.resolve({ status });
+      finishLater.resolve();
+      await cache.close();
+    }
+  });
+
+  test(`recovery defers memory admission during a conditional write (${matched ? 'matched' : 'mismatch'})`, async () => {
+    const commit = Promise.withResolvers();
+    const writes = [];
+    const { cache } = fixture({ adapter: adapter({
+      async put(value) {
+        writes.push(value.revision);
+        return value.revision === 'conditional' ? commit.promise : { status: 'stored' };
+      },
+    }) });
+    const write = cache.put(record(1, { revision: 'conditional' }), { ifRevision: matched ? null : 'stale' });
+    const admitted = cache.stageLegacy(record(1, { revision: 'legacy' }));
+    const immediate = cache.peek(url(1));
+    const status = matched ? 'stored' : 'skipped';
+    commit.resolve({ status });
+    assert.deepEqual(await write, { status });
+    await cache.settled();
+    assert.equal(admitted, false);
+    assert.equal(immediate, null);
+    assert.equal(cache.peek(url(1))?.revision, matched ? 'conditional' : 'legacy');
+    assert.deepEqual(writes, matched ? ['conditional'] : ['conditional', 'legacy']);
+  });
+}
