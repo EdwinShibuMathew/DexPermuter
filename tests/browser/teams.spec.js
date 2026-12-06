@@ -675,6 +675,7 @@ test('bulk restore yields to browser tasks before all teams are saved', async ({
           restoreDisabled: document.querySelector('#import-teams').disabled,
           exportDisabled: document.querySelector('#export-teams').disabled,
           status: document.querySelector('#backup-status').textContent,
+          mayLeave: window.dispatchEvent(new Event('beforeunload', { cancelable: true })),
         };
       }, 0);
     };
@@ -684,9 +685,51 @@ test('bulk restore yields to browser tasks before all teams are saved', async ({
   await restore(page, { version: 2, teams });
   await expect(page.locator('#backup-status')).toHaveText('100 imported · 0 skipped · 0 failed.');
   const heartbeat = await page.evaluate(() => window.__restoreHeartbeat);
-  expect(heartbeat).toMatchObject({ restoreDisabled: true, exportDisabled: true, status: 'Restoring backup…' });
+  expect(heartbeat).toMatchObject({ restoreDisabled: true, exportDisabled: true, status: 'Restoring backup…', mayLeave: false });
   expect(heartbeat.writes).toBeGreaterThan(0);
   expect(heartbeat.writes).toBeLessThan(teams.length);
   await expect(page.locator('#import-teams')).toBeEnabled();
   await expect(page.locator('#export-teams')).toBeEnabled();
+  expect(await page.evaluate(() => window.dispatchEvent(new Event('beforeunload', { cancelable: true })))).toBe(true);
+});
+
+test('remote team bursts redraw once while the active team conflicts immediately', async ({ page, context }) => {
+  await freezeTime(page);
+  await page.goto('./');
+  await newTeam(page, 'Active team');
+  const [active] = await records(page);
+  await openLibrary(page);
+  await page.evaluate(prefix => {
+    const list = document.querySelector('#team-list');
+    const replace = list.replaceChildren.bind(list);
+    window.__libraryRedraws = 0;
+    window.__remoteTeamEvents = 0;
+    list.replaceChildren = (...nodes) => {
+      window.__libraryRedraws += 1;
+      return replace(...nodes);
+    };
+    window.addEventListener('storage', ({ key }) => {
+      if (key?.startsWith(prefix)) window.__remoteTeamEvents += 1;
+    });
+  }, TEAM_PREFIX);
+
+  const other = await context.newPage();
+  await other.goto('./');
+  const teams = Array.from({ length: 20 }, (_, index) => backupRecord(`remote-${index}`));
+  await other.evaluate(({ prefix, records }) => {
+    for (const record of records) localStorage.setItem(prefix + record.id, JSON.stringify(record));
+  }, { prefix: TEAM_PREFIX, records: [{ ...active, note: 'Remote edit' }, ...teams.slice(0, 10)] });
+  await expect(page.locator('#team-conflict')).toBeVisible();
+  await expect.poll(() => page.evaluate(() => window.__remoteTeamEvents)).toBe(11);
+  await page.clock.runFor(60);
+  expect(await page.evaluate(() => window.__libraryRedraws)).toBe(0);
+
+  await other.evaluate(({ prefix, records }) => {
+    for (const record of records) localStorage.setItem(prefix + record.id, JSON.stringify(record));
+  }, { prefix: TEAM_PREFIX, records: teams.slice(10) });
+  await expect.poll(() => page.evaluate(() => window.__remoteTeamEvents)).toBe(21);
+  await page.clock.runFor(40);
+  await expect(page.locator('#team-list > li')).toHaveCount(21);
+  expect(await page.evaluate(() => window.__libraryRedraws)).toBe(1);
+  await other.close();
 });

@@ -1,6 +1,8 @@
 import { MAX_BACKUP_BYTES } from './teams.js';
 import { StorageError } from './storage/errors.js';
 
+const LIBRARY_REFRESH_DELAY_MS = 100;
+
 function saveError(error) {
   switch (error.category) {
     case 'quota': return 'Browser storage is full. Free up space, then retry or download a backup.';
@@ -49,6 +51,7 @@ export function createTeamWorkspace({ root, onSelectionChange, inspectMember, re
   let dirty = false;
   let conflicted = false;
   let noteTimer;
+  let libraryRefreshTimer = null;
 
   const showError = message => { errorMessage.textContent = message; };
   function showBackupStatus(message, failed = false) {
@@ -157,6 +160,8 @@ export function createTeamWorkspace({ root, onSelectionChange, inspectMember, re
   }
 
   function renderLibrary() {
+    clearTimeout(libraryRefreshTimer);
+    libraryRefreshTimer = null;
     const result = repository.list();
     const focus = document.activeElement;
     const focusId = focus?.dataset.teamId;
@@ -362,7 +367,7 @@ export function createTeamWorkspace({ root, onSelectionChange, inspectMember, re
     }
   });
   repository.subscribe(({ id }) => {
-    renderLibrary();
+    libraryRefreshTimer ??= setTimeout(renderLibrary, LIBRARY_REFRESH_DELAY_MS);
     if (!active || (id !== null && id !== active.id)) return;
     try {
       if (baseline !== null) {
@@ -382,8 +387,17 @@ export function createTeamWorkspace({ root, onSelectionChange, inspectMember, re
     showError('Reload the saved team or save your current edits as a copy.');
     renderEditor();
   });
-  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') persist(); });
-  window.addEventListener('beforeunload', event => { persist(); if (dirty || conflicted) { event.preventDefault(); event.returnValue = ''; } });
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') persist();
+    else if (libraryRefreshTimer !== null) renderLibrary();
+  });
+  window.addEventListener('beforeunload', event => {
+    persist();
+    if (dirty || conflicted || restoreButton.disabled) {
+      event.preventDefault();
+      event.returnValue = '';
+    }
+  });
   renderLibrary(); renderEditor();
 
   return {
