@@ -139,6 +139,8 @@ async function cachedRevision(page, url) {
 test('startup resumes migration after a tab closes between commit and legacy cleanup', async ({ page, context, api }) => {
   const url = API_ROOT + 'pokemon/1/';
   const key = CACHE_PREFIX + url;
+  // Hold the clock so the transaction watchdog cannot clean up in place of the reopened tab.
+  await freezeTime(page);
   await page.addInitScript(({ key, data }) => {
     localStorage.setItem(key, JSON.stringify({ savedAt: Date.now(), data }));
     const original = Object.getOwnPropertyDescriptor(IDBTransaction.prototype, 'oncomplete');
@@ -152,14 +154,17 @@ test('startup resumes migration after a tab closes between commit and legacy cle
   }, { key, data: apiData('pokemon/1/') });
   await activateCache(page, 'indexeddb');
   await page.goto('./');
+  await page.clock.runFor(1);
   await expect.poll(() => page.evaluate(() => window.__migrationCommitted)).toBe(true);
-  expect(await page.evaluate(key => localStorage.getItem(key), key)).not.toBeNull();
   const originalRevision = await cachedRevision(page, url);
   expect(originalRevision).toBeTruthy();
+  expect(await page.evaluate(key => localStorage.getItem(key), key)).not.toBeNull();
   await page.close();
   const reopened = await context.newPage();
+  await freezeTime(reopened);
   await activateCache(reopened, 'indexeddb');
   await reopened.goto('./');
+  await reopened.clock.runFor(1);
   await expect.poll(() => reopened.evaluate(key => localStorage.getItem(key), key)).toBeNull();
   expect(await cachedRevision(reopened, url)).toBe(originalRevision);
   expect(api.calls).toHaveLength(0);
