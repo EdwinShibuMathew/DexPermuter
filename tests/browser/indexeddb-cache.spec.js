@@ -365,9 +365,13 @@ for (const mode of ['timeout', 'cancel', 'quota']) {
     const result = await page.evaluate(async mode => {
       const { create, record, url, inspect } = cacheTest;
       const events = [];
+      // Seed and upgrade under the default watchdog so slow runners cannot time out setup.
+      const seed = create();
+      await seed.put(record(1));
+      await seed.put(record(2));
+      await seed.close();
       const cache = create({ phaseTimeoutMs: 100, onDiagnostic: event => events.push(event) });
-      await cache.put(record(1));
-      await cache.put(record(2));
+      await cache.get(url(1));
 
       const terminal = mode === 'quota' ? 'onabort' : 'oncomplete';
       const original = Object.getOwnPropertyDescriptor(IDBTransaction.prototype, terminal);

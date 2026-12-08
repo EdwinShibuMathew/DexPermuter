@@ -256,11 +256,105 @@ synthetic keys. These are primitive timings, not a migration throughput benchmar
 | Desktop 1280 × 800 | 2.8 | 0.5 | 0.4–1.1 | 6.8–8.7 |
 | Mobile emulation 390 × 844 | 2.6 | 0.4–0.5 | 0.4–1.2 | 7.1–8.5 |
 
-Budget suitability, production startup/migration latency, persistent quota isolation,
-Firefox/WebKit behavior, physical Safari macOS/iOS and Chrome Android remain
-**unverified** here. Mobile Chromium emulation is layout/device emulation, not proof
-of branded mobile browser behavior. Retain the starting limits/watchdogs until
-representative integration and real-device QA justify a reviewed change.
+Budget suitability and production startup/migration latency remain **unverified**.
+Retain the starting limits and watchdogs until representative integration and
+real-device QA justify a reviewed change.
+
+## Integrated validation for issue #18
+
+The browser workflow runs the pinned Playwright Chromium desktop and mobile
+projects, Firefox desktop, and WebKit desktop. Each browser job must pass the
+aggregate deployment check. Chromium mobile is viewport and input emulation.
+Playwright WebKit runs a test browser on Linux. Record branded-browser and
+physical-device outcomes in the manual table below.
+
+Use the Actions run for the reviewed commit as the automated evidence record.
+The Chromium job publishes `native-quota-<run-id>` with the browser version,
+mode, synthetic payload size, team-write outcomes, and sentinel checks.
+The payload size counts ASCII filler and does not measure browser capacity.
+
+| Mode | Scenarios and expected evidence |
+| --- | --- |
+| Inactive control | Desktop Chromium reaches native localStorage quota and the team write fails. The draft exports, and owned cache data and sentinels remain. |
+| Integrated memory | The native quota failure triggers one successful team-write retry. Team and sentinel data survive reload. Same-tab warm search works when the API fails, and a fresh page needs the API again. |
+| Integrated IndexedDB | The same quota recovery succeeds. Warm responses survive reload while API requests fail. Quota, access and open faults, an open watchdog, and a native transaction abort retain usable search and team export. Interrupted migration resumes and mixed-mode tabs preserve team conflicts and backups. |
+
+On commit `10f6d54`, desktop Chromium 156.0.8078.4 stored 46 synthetic legacy
+entries with 5,237,824 ASCII filler bytes per scenario before reaching quota.
+The inactive team write failed with `QuotaExceededError` and the draft
+exported. Integrated memory and IndexedDB each reported one native quota
+failure followed by a successful save, and the saved team exported after
+reload. All three scenarios preserved the sentinels.
+
+The same revision passed all 297 applicable local Playwright cases across
+Chromium desktop (77), Chromium mobile emulation (74), Firefox desktop (73),
+and WebKit desktop (73). The Ubuntu 24.04 GitHub Actions matrix and aggregate
+browser check also passed with Playwright 1.64.1. [CI run](https://github.com/EdwinShibuMathew/DexPermuter/actions/runs/48098553384)
+
+Quota tests use a fresh Chromium profile and synthetic owned legacy cache
+keys with a bounded fill. IndexedDB quota is fault-injected. Real IndexedDB
+disk-quota behavior remains **unverified**.
+
+### Manual device handoff
+
+For each device, serve the reviewed commit on an isolated HTTPS test origin
+through a trusted test proxy. Serve static assets normally, supply fixture
+responses for the PokéAPI URLs requested by the test searches, and block other
+external traffic. Use clean site data and synthetic teams and cache entries.
+Apply the test activation values in the served `js/storage/config.js` response.
+Use the same origin when switching modes so that the test retains its storage.
+
+1. In inactive mode, create a team and run a fixture search to seed legacy
+   responses. Add unrelated and future-version sentinels. Leave one inactive tab
+   open for the mixed-mode check.
+2. Switch the test origin to active memory. Open a second tab, confirm legacy
+   cleanup and team preservation, and save, export and reopen a team. Edit that
+   team from both tabs and verify that the conflict can be exported.
+3. Switch to active IndexedDB. Warm a fixture search, reload, and repeat it with
+   API requests blocked at the proxy. Confirm that cards load and team saves and
+   exports still work. Record any recovery or platform limitation observed.
+   In each active mode, repeat the team save with the one-shot quota injection
+   from the browser integration test. Seed one fresh owned cache entry after
+   startup and throw `QuotaExceededError` on the next team write. Verify that
+   the retry saves the team and that the owned entry is removed while the
+   sentinels keep their original values. Record this as injected recovery.
+4. Switch back to active memory on the same origin. Verify that teams, exports
+   and sentinels survive, and that new API responses avoid localStorage. Switch
+   to IndexedDB again with its API requests still blocked and verify the
+   previously persisted search can be reopened.
+5. In active IndexedDB, inject quota, access, open, watchdog and
+   transaction-abort failures one at a time. For each, confirm that search
+   remains usable, team edits can be saved or exported, and API responses do not
+   fall back to bulk localStorage writes. Record these as injected results.
+6. Test native IndexedDB disk quota only in a disposable environment with a
+   controllable storage limit. Record how the limit was imposed, the reported
+   error and the cache recovery. Confirm that search, team save and export still
+   work and existing teams and sentinels survive. Reopen the app and check the
+   team and any persisted responses. Leave the result Unverified where no
+   controlled limit is available. Do not exhaust a personal device's disk.
+
+The [manual storage QA checklist on #18](https://github.com/EdwinShibuMathew/DexPermuter/issues/18#issuecomment-7523956942)
+has the full steps and expected observations.
+
+Record Pass, Fail or Unverified for each outcome, with observed behavior and any
+setup limitation. Keep injected and native results separate. Keep the manual
+gate open until evidence is recorded for all three devices.
+
+| Field | Mac / Safari | Physical iPhone or iPad / Safari | Physical Android device / Chrome |
+| --- | --- | --- | --- |
+| Commit | Pending | Pending | Pending |
+| Device model | Pending | Pending | Pending |
+| Test date | Pending | Pending | Pending |
+| Browser version | Pending | Pending | Pending |
+| OS version | Pending | Pending | Pending |
+| Memory recovery | Unverified | Unverified | Unverified |
+| IndexedDB recovery | Unverified | Unverified | Unverified |
+| Conflict and export | Unverified | Unverified | Unverified |
+| Offline warm reads | Unverified | Unverified | Unverified |
+| Rollback | Unverified | Unverified | Unverified |
+| Injected IndexedDB faults | Unverified | Unverified | Unverified |
+| Native IndexedDB disk quota | Unverified | Unverified | Unverified |
+| Limitations and unverified combinations | Pending | Pending | Pending |
 
 ## Delivery and rollback
 

@@ -1,14 +1,8 @@
-import { readFile } from 'node:fs/promises';
-import { test, expect, apiData, freezeTime, submit } from './fixtures.js';
+import { test, expect, apiData, downloadBackup, freezeTime, submit } from './fixtures.js';
 import { TEAM_PREFIX } from '../../js/storage/team-storage.js';
 
 const memberButton = (page, number) => page.locator(`#results-grid .team-member-button[data-number="${number}"]`);
 const row = (page, number) => page.locator(`#team-roster > li[data-number="${number}"]`);
-
-// Every scenario must install interception, including tests that only use page.
-test.beforeEach(async ({ api }) => {
-  expect(api.calls).toHaveLength(0);
-});
 
 async function renameTeam(page, name) {
   await page.getByRole('button', { name: 'Rename team', exact: true }).click();
@@ -39,12 +33,6 @@ function legacyRecord(id = 'legacy') {
 
 async function restore(page, value) {
   await page.locator('#team-backup-file').setInputFiles({ name: 'teams.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(value)) });
-}
-
-async function downloadBackup(page, control = '#export-teams') {
-  const pending = page.waitForEvent('download');
-  await page.locator(control).click();
-  return JSON.parse(await readFile(await (await pending).path(), 'utf8'));
 }
 
 async function tabToMember(page, number = 1) {

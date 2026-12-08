@@ -37,7 +37,7 @@ test('a failing fixture keeps its offline guard through late work and context cl
   });
   const sentinel = new Error('Deliberate failure while requests are held');
   let api;
-  await expect(withApiFixture({ page, context, baseURL }, async fixture => {
+  await expect(withApiFixture({ context, baseURL }, async fixture => {
     api = fixture;
     api.hold(() => true);
     await page.goto('./');
@@ -55,9 +55,12 @@ test('a failing fixture keeps its offline guard through late work and context cl
   expect(api.calls).toHaveLength(24);
   api.assertClean();
   expect(escaped).toEqual([]);
+  const other = await context.newPage();
+  await other.goto('./');
   api.hold(() => true);
-  await submit(page, '34');
+  await submit(other, '34');
   await expect.poll(async () => (await api.probe()).active).toBe(4);
+  expect(api.calls).toHaveLength(28);
   await context.close();
   expect((await api.probe()).active).toBe(0);
   expect(escaped).toEqual([]);
