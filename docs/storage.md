@@ -297,21 +297,27 @@ disk-quota behavior remains **unverified**.
 
 ### Manual device handoff
 
-For each device, serve the reviewed commit on an isolated HTTPS test origin
-through a trusted test proxy. Serve static assets normally, supply fixture
-responses for the PokéAPI URLs requested by the test searches, and block other
-external traffic. Use clean site data and synthetic teams and cache entries.
-Apply the test activation values in the served `js/storage/config.js` response.
-Use the same origin when switching modes so that the test retains its storage.
+Build a test copy of the reviewed commit with
+`node tools/build-qa-copy.js <output-folder>` and upload that folder to a static
+HTTPS host on its own origin, such as Netlify Drop. Do not host it under the
+live site's origin, because the two would share browser storage. The build
+leaves the repository's activation values unchanged.
 
-1. In inactive mode, create a team and run a fixture search to seed legacy
+In the copy, the page address selects the mode: `?v=a` is inactive, `?v=b` is
+active memory and `?v=c` is active IndexedDB. A bar at the top switches modes,
+shows the build commit and blocks PokéAPI requests for the current tab. Testers
+use live PokéAPI data and this block, so no proxy or fixture responses are
+needed. Use a normal browser window with clean site data and synthetic teams.
+Run the steps that add sentinels or inject faults with browser developer tools.
+
+1. In inactive mode, create a team and run a test search to seed legacy
    responses. Add unrelated and future-version sentinels. Leave one inactive tab
    open for the mixed-mode check.
 2. Switch the test origin to active memory. Open a second tab, confirm legacy
    cleanup and team preservation, and save, export and reopen a team. Edit that
    team from both tabs and verify that the conflict can be exported.
-3. Switch to active IndexedDB. Warm a fixture search, reload, and repeat it with
-   API requests blocked at the proxy. Confirm that cards load and team saves and
+3. Switch to active IndexedDB. Warm a test search, reload, and repeat it with
+   API requests blocked from the bar. Confirm that cards load and team saves and
    exports still work. Record any recovery or platform limitation observed.
    In each active mode, repeat the team save with the one-shot quota injection
    from the browser integration test. Seed one fresh owned cache entry after
