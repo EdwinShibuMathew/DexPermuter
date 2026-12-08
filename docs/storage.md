@@ -60,8 +60,9 @@ diagnostic callback and policy limits; Node tests need no browser installation.
 | Method | Required behavior |
 | --- | --- |
 | `peek(url)` | Synchronous memory-only valid record or `null`. No storage promises; an optional legacy bridge may synchronously promote a requested legacy record during migration. |
+| `touchWarm(url)` | Schedule a nonblocking, revision-guarded touch of a warm record. |
 | `get(url,{signal})` | Async memory/persistent lookup; validate schema, age and payload before admission. Failures become misses; caller cancellation remains `AbortError`. Storage work consumes no network slot. |
-| `put(record,{ifRevision})` | Bounded write/admission returning `{status:'stored'|'memory'|'skipped'}`. `stored` means transaction **complete**, not request success. If specified, `ifRevision:null` means insert only if absent; a string means replace only that revision. Conditions apply consistently in memory and persistence. |
+| `put(record,{ifRevision,signal})` | Bounded write/admission returning `{status:'stored'|'memory'|'skipped'}`. `stored` means transaction **complete**, not request success. If specified, `ifRevision:null` means insert only if absent; a string means replace only that revision. Conditions apply consistently in memory and persistence. |
 | `remove(url,{ifRevision})` | Bounded conditional delete; `true` only if deleted. A stale revision or failed delete returns `false`, with sanitized diagnostics for failures. |
 | `stageLegacy(record, {transfer})` | Synchronously admit eligible legacy data without replacing equally fresh or fresher memory. Return whether reusable memory admitted it. By default, queue a guarded transfer for every valid candidate regardless of memory admission. The migration bridge passes `transfer: false`. |
 | `migrateLegacy(record)` | Confirm a committed or equally fresh or fresher persistent copy. If persistence is unavailable, confirm an equally fresh or fresher reusable memory copy. Return `false` when neither is confirmed. |
@@ -99,7 +100,10 @@ Register/join request consumers **before** asynchronous cache reads. Enqueue a
 network request only while its pending-entry identity is current and consumers
 remain. Preserve synchronous warm-core subscription and keep body-read slots and
 network timeouts separate from storage watchdogs. Normal API promises settle after
-the bounded cache write; invalid or abandoned responses cannot populate cache.
+the bounded cache write. Final-consumer cancellation aborts the write and queues
+revision-conditional cleanup to handle a transaction that already committed.
+Warm core lookups subscribe to evolution synchronously and wait for any matching
+core writes before returning.
 
 ## Schema, budgets and eviction
 

@@ -686,3 +686,164 @@ test('late cache reads cannot disturb a replacement request', async () => {
   assert.deepEqual(await current, { id: 2 });
   assert.equal(requests, 1);
 });
+
+test('canceling the final consumer aborts the cache write and removes only its revision', async () => {
+  const { createResourceCache } = await import('../js/storage/resource-cache.js');
+  const held = deferred();
+  const started = deferred();
+  const values = new Map();
+  let activeSignal;
+  const adapter = {
+    async put(record, { signal }) {
+      activeSignal = signal;
+      started.resolve();
+      await held.promise;
+      values.set(record.url, record);
+      return { status: 'stored' };
+    },
+    async remove(url, { ifRevision }) {
+      await held.promise;
+      if (values.get(url)?.revision !== ifRevision) return false;
+      values.delete(url);
+      return true;
+    },
+    get: async url => values.get(url) ?? null,
+    settled: async () => {}, close: async () => {},
+  };
+  const cache = createResourceCache({ validateResource: () => true, adapter });
+  const client = createApiClient({ cache, fetchImpl: async () => response({ id: 1 }) });
+  const controller = new AbortController();
+  const result = assert.rejects(client.fetchResource('generation/1/', { signal: controller.signal }), { name: 'AbortError' });
+  await started.promise;
+  controller.abort();
+  await result;
+  assert.equal(activeSignal.aborted, true);
+  assert.equal(cache.peek(root + 'generation/1/'), null);
+  held.resolve();
+  await cache.settled();
+  assert.equal(values.size, 0);
+  await cache.close();
+});
+
+test('one remaining consumer keeps a shared cache write alive', async () => {
+  const held = deferred();
+  const started = deferred();
+  let signal;
+  const cache = {
+    peek: () => null, get: async () => null,
+    async put(_record, options) { signal = options.signal; started.resolve(); await held.promise; },
+    retain: () => ({}), release: () => {},
+  };
+  const client = createApiClient({ cache, fetchImpl: async () => response({ id: 1 }) });
+  const controller = new AbortController();
+  const canceled = assert.rejects(client.fetchResource('generation/1/', { signal: controller.signal }), { name: 'AbortError' });
+  const survivor = client.fetchResource('generation/1/');
+  await started.promise;
+  controller.abort();
+  await canceled;
+  assert.equal(signal.aborted, false);
+  held.resolve();
+  assert.deepEqual(await survivor, { id: 1 });
+});
+
+test('warm core joins pending writes while subscribing to evolution synchronously', async () => {
+  const { createResourceCache } = await import('../js/storage/resource-cache.js');
+  const held = deferred();
+  const started = deferred();
+  const evolution = deferred();
+  const evolutionStarted = deferred();
+  const adapter = {
+    async put(value) {
+      if (value.url.includes('/pokemon/')) { started.resolve(); await held.promise; }
+      return { status: 'stored' };
+    },
+    get: async () => null, settled: async () => {}, close: async () => {},
+  };
+  const cache = createResourceCache({ adapter, validateResource: () => true });
+  const client = createApiClient({ cache, fetchImpl: async url => {
+    if (url.includes('/evolution-chain/')) { evolutionStarted.resolve(); return { ok: true, json: () => evolution.promise }; }
+    return response(fixtureFor(url));
+  } });
+  const first = client.getPokemon(1);
+  await started.promise;
+  await settle();
+  let finished = false;
+  const second = client.getPokemon(1).then(value => { finished = true; return value; });
+  try {
+    await evolutionStarted.promise;
+    evolution.resolve({ chain: node('bulbasaur') });
+    await settle();
+    assert.equal(finished, false);
+  } finally {
+    held.resolve();
+    evolution.resolve({ chain: node('bulbasaur') });
+    await Promise.all([first, second]);
+    await cache.close();
+  }
+});
+
+test('warm API hits schedule persistent touches without renewing expiry', async () => {
+  const { createResourceCache } = await import('../js/storage/resource-cache.js');
+  let clock = 100;
+  const rows = new Map();
+  const touches = [];
+  const adapter = {
+    async put(value, { ifRevision } = {}) {
+      if (ifRevision) touches.push(value);
+      rows.set(value.url, value);
+      return { status: 'stored' };
+    },
+    get: async url => rows.get(url) ?? null,
+    settled: async () => {}, close: async () => {},
+  };
+  const cache = createResourceCache({ adapter, now: () => clock, validateResource: () => true });
+  const client = createApiClient({ cache, now: () => clock, fetchImpl: async () => response({ id: 1 }) });
+  await client.fetchResource('generation/1/');
+  clock = 200;
+  await client.fetchResource('generation/1/');
+  await cache.settled();
+  assert.equal(touches.length, 1);
+  assert.equal(touches[0].lastAccessed, 200);
+  assert.equal(touches[0].expiresAt, 100 + 604800000);
+  await cache.close();
+});
+
+test('cancellation cleanup preserves a newer persistent and memory revision', async () => {
+  const { createResourceCache } = await import('../js/storage/resource-cache.js');
+  const held = deferred();
+  const started = deferred();
+  const url = root + 'generation/1/';
+  let saved;
+  const adapter = {
+    async put(record) {
+      if (record.revision === 'abandoned') { started.resolve(); await held.promise; }
+      saved = record;
+      return { status: 'stored' };
+    },
+    async remove(_url, { ifRevision }) {
+      await held.promise;
+      if (saved?.revision !== ifRevision) return false;
+      saved = null;
+      return true;
+    },
+    get: async () => saved,
+    settled: async () => {}, close: async () => {},
+  };
+  const now = () => 100;
+  const cache = createResourceCache({ adapter, now, validateResource: () => true });
+  const client = createApiClient({ cache, now, createRevision: () => 'abandoned', fetchImpl: async () => response({ id: 1 }) });
+  const controller = new AbortController();
+  const request = assert.rejects(client.fetchResource(url, { signal: controller.signal }), { name: 'AbortError' });
+  await started.promise;
+  controller.abort();
+  await request;
+  held.resolve();
+  await settle();
+  const replacement = { url, data: { id: 2 }, schemaVersion: 1, revision: 'newer', savedAt: 100,
+    expiresAt: 100 + 604800000, lastAccessed: 100 };
+  await cache.put(replacement);
+  await cache.settled();
+  assert.equal(cache.peek(url).revision, 'newer');
+  assert.equal(saved.revision, 'newer');
+  await cache.close();
+});

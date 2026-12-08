@@ -252,20 +252,41 @@ export function createCompatibilityCache({ storage = browserStorage(), cacheTtlM
 
   function writeCache(url, data) {
     const entry = { savedAt: now(), data };
+    const raw = JSON.stringify(entry);
     memory.set(url, entry);
-    if (!storage) return;
-    try { storage.setItem(CACHE_PREFIX + url, JSON.stringify(entry)); } catch {
-      try {
-        pruneStorage();
-        storage.setItem(CACHE_PREFIX + url, JSON.stringify(entry));
-      } catch { /* In-memory caching remains available when storage is full or blocked. */ }
+    if (storage) {
+      try { storage.setItem(CACHE_PREFIX + url, raw); } catch {
+        try {
+          pruneStorage();
+          storage.setItem(CACHE_PREFIX + url, raw);
+        } catch { /* In-memory caching remains available when storage is full or blocked. */ }
+      }
     }
+    return { entry, raw };
   }
 
   return {
     peek(url) { const data = readCache(url); return data ? { data } : null; },
     async get(url) { const data = readCache(url); return data ? { data } : null; },
-    async put(record) { writeCache(record.url, record.data); return { status: 'stored' }; },
+    async put(record, { signal } = {}) {
+      signal?.throwIfAborted();
+      const { entry, raw } = writeCache(record.url, record.data);
+      const cancel = () => {
+        if (memory.get(record.url) === entry) memory.delete(record.url);
+        try {
+          if (storage?.getItem(CACHE_PREFIX + record.url) === raw) storage.removeItem(CACHE_PREFIX + record.url);
+        } catch { /* Storage can be blocked. */ }
+      };
+      signal?.addEventListener('abort', cancel, { once: true });
+      try {
+        await Promise.resolve();
+        signal?.throwIfAborted();
+        return { status: 'stored' };
+      } finally {
+        signal?.removeEventListener('abort', cancel);
+      }
+    },
+    touchWarm() {},
     retain() { return {}; },
     release() {},
   };
@@ -302,7 +323,8 @@ export function createApiClient({
             const savedAt = now();
             const record = { url: entry.url, data, schemaVersion: 1, revision: createRevision(),
               savedAt, expiresAt: savedAt + WEEK_MS, lastAccessed: savedAt };
-            return cache.put(record);
+            entry.revision = record.revision;
+            return cache.put(record, { signal: entry.controller.signal });
           }).catch(() => {}).then(() => finish(entry, null, data));
         },
         error => {
@@ -381,7 +403,10 @@ export function createApiClient({
     const url = resourceUrl(resource);
     let entry = pending.get(url);
     const cached = entry ? null : cache.peek(url);
-    if (cached) return cached.data;
+    if (cached) {
+      cache.touchWarm?.(url);
+      return cached.data;
+    }
     if (!entry) {
       entry = { url, controller: new AbortController(), consumers: new Set(), state: 'reading' };
       pending.set(url, entry);
@@ -410,12 +435,29 @@ export function createApiClient({
     const urls = resources.map(resourceUrl);
     const lease = cache.retain(urls);
     try {
-      const cached = urls.map(url => cache.peek(url)?.data);
-      // With cached core data, subscribe to evolution before search handoff cancels
-      // the old consumer. Even awaiting fulfilled promises would create a gap.
-      const [pokemonResult, speciesResult] = cached.every(Boolean)
-        ? cached.map(value => ({ status: 'fulfilled', value }))
-        : await Promise.allSettled(resources.map(resource => fetchResource(resource, { signal })));
+      const cached = urls.map(url => cache.peek(url));
+      const canUseWarm = cached.every((record, index) => {
+        const entry = pending.get(urls[index]);
+        return record && (!entry || (entry.state === 'writing' && entry.revision === record.revision));
+      });
+      let coreWrites = [];
+      let pokemonResult;
+      let speciesResult;
+      if (canUseWarm) {
+        coreWrites = urls.map((url, index) => {
+          const entry = pending.get(url);
+          if (!entry) {
+            cache.touchWarm?.(url);
+            return Promise.resolve();
+          }
+          return subscribe(entry, signal).then(() => cache.touchWarm?.(url));
+        });
+        // Observe rejections immediately while evolution is in flight.
+        coreWrites.forEach(promise => { void promise.catch(() => {}); });
+        [pokemonResult, speciesResult] = cached.map(record => ({ status: 'fulfilled', value: record.data }));
+      } else {
+        [pokemonResult, speciesResult] = await Promise.allSettled(resources.map(resource => fetchResource(resource, { signal })));
+      }
       signal?.throwIfAborted();
       if (pokemonResult.status === 'rejected') throw pokemonResult.reason;
       const species = speciesResult.status === 'fulfilled' ? speciesResult.value : null;
@@ -428,6 +470,7 @@ export function createApiClient({
         if (signal?.aborted || error.name === 'AbortError') throw error;
         data.evolutionError = error.message || 'Evolution information could not be loaded.';
       }
+      await Promise.all(coreWrites);
       signal?.throwIfAborted();
       return data;
     } finally {

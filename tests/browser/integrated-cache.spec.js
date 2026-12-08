@@ -47,3 +47,48 @@ test('active integration invokes team quota recovery', async ({ page, api }) => 
   expect(await page.evaluate(key => [window.__teamQuotaInjected, localStorage.getItem(key)], legacyKey)).toEqual([true, null]);
   expect(api.calls).toHaveLength(0);
 });
+
+test('cancellation after IndexedDB commit removes only the abandoned revision', async ({ page, api }) => {
+  await page.goto('./');
+  const result = await page.evaluate(async () => {
+    const { createApiClient } = await import('./js/api.js');
+    const { createResourceCache } = await import('./js/storage/resource-cache.js');
+    const { createIndexedDbCache } = await import('./js/storage/indexeddb-cache.js');
+    const now = () => 10_000;
+    const validateResource = () => true;
+    const adapter = createIndexedDbCache({ now, validateResource });
+    const descriptor = Object.getOwnPropertyDescriptor(IDBTransaction.prototype, 'oncomplete');
+    const committed = Promise.withResolvers();
+    let release;
+    Object.defineProperty(IDBTransaction.prototype, 'oncomplete', {
+      ...descriptor,
+      set(listener) {
+        descriptor.set.call(this, event => {
+          if (this.mode === 'readwrite' && !release) {
+            release = () => listener.call(this, event);
+            committed.resolve();
+          } else listener.call(this, event);
+        });
+      },
+    });
+    const cache = createResourceCache({ now, validateResource, adapter });
+    const client = createApiClient({ cache, now, fetchImpl: async () => ({ ok: true, json: async () => ({ id: 1 }) }) });
+    const controller = new AbortController();
+    const url = 'https://pokeapi.co/api/v2/generation/1/';
+    const result = client.fetchResource(url, { signal: controller.signal }).catch(error => error.name);
+    try {
+      await committed.promise;
+      controller.abort();
+      const canceled = await result;
+      release();
+      await cache.settled();
+      return { canceled, memory: cache.peek(url), persisted: await adapter.get(url) };
+    } finally {
+      Object.defineProperty(IDBTransaction.prototype, 'oncomplete', descriptor);
+      release?.();
+      await cache.close();
+    }
+  });
+  expect(result).toEqual({ canceled: 'AbortError', memory: null, persisted: null });
+  expect(api.calls).toHaveLength(0);
+});

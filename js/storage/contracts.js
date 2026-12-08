@@ -20,8 +20,9 @@
  *
  * @typedef {Object} ResourceCache
  * @property {(url: string) => CacheRecord|null} peek Synchronous; no I/O or promises.
+ * @property {(url: string) => void} touchWarm Schedule a revision-guarded warm touch.
  * @property {(url: string, options?: {signal?: AbortSignal}) => Promise<CacheRecord|null>} get
- * @property {(record: CacheRecord, options?: {ifRevision?: string|null}) => Promise<CacheWriteResult>} put
+ * @property {(record: CacheRecord, options?: {ifRevision?: string|null, signal?: AbortSignal}) => Promise<CacheWriteResult>} put
  * @property {(record: CacheRecord, options?: {transfer?: boolean}) => boolean} stageLegacy Attempt synchronous memory admission and normally enqueue a serialized transfer independently.
  * @property {(record: CacheRecord) => Promise<boolean>} migrateLegacy Confirm a committed copy or reusable memory fallback before legacy cleanup.
  * @property {(url: string, options?: {ifRevision?: string}) => Promise<boolean>} remove
