@@ -725,6 +725,58 @@ test('canceling the final consumer aborts the cache write and removes only its r
   await cache.close();
 });
 
+for (const mode of ['memory', 'fallback', 'persistent']) {
+  test(`cancellation through API settlement cleans the ${mode} cache revision`, async () => {
+    const { createResourceCache } = await import('../js/storage/resource-cache.js');
+    const controller = new AbortController();
+    const values = new Map();
+    const adapter = mode === 'memory' ? undefined : {
+      get: async url => values.get(url) ?? null,
+      async put(record) {
+        if (mode === 'fallback') throw new Error('unavailable');
+        values.set(record.url, record);
+        return { status: 'stored' };
+      },
+      async remove(url, { ifRevision }) {
+        if (values.get(url)?.revision !== ifRevision) return false;
+        return values.delete(url);
+      },
+      settled: async () => {}, close: async () => {},
+    };
+    const cache = createResourceCache({ validateResource: () => true, adapter });
+    const originalPut = cache.put;
+    cache.put = (...args) => {
+      const write = originalPut(...args);
+      if (mode === 'memory') queueMicrotask(() => controller.abort());
+      else void write.then(() => controller.abort());
+      return write;
+    };
+    const url = root + 'generation/1/';
+    const lease = cache.retain([url]);
+    const client = createApiClient({ cache, fetchImpl: async () => response({ id: 1 }) });
+    await assert.rejects(client.fetchResource(url, { signal: controller.signal }), { name: 'AbortError' });
+    await cache.settled();
+    assert.equal(cache.peek(url), null);
+    assert.equal(values.has(url), false);
+    cache.put = originalPut;
+    assert.deepEqual(await client.fetchResource(url), { id: 1 });
+    assert.ok(cache.peek(url));
+    cache.release(lease);
+    await cache.close();
+  });
+}
+
+test('aborting after API completion retains the cached response', async () => {
+  const { createResourceCache } = await import('../js/storage/resource-cache.js');
+  const cache = createResourceCache({ validateResource: () => true });
+  const controller = new AbortController();
+  const client = createApiClient({ cache, fetchImpl: async () => response({ id: 1 }) });
+  await client.fetchResource('generation/1/', { signal: controller.signal });
+  controller.abort();
+  assert.ok(cache.peek(root + 'generation/1/'));
+  await cache.close();
+});
+
 test('one remaining consumer keeps a shared cache write alive', async () => {
   const held = deferred();
   const started = deferred();

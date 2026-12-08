@@ -268,7 +268,7 @@ export function createCompatibilityCache({ storage = browserStorage(), cacheTtlM
   return {
     peek(url) { const data = readCache(url); return data ? { data } : null; },
     async get(url) { const data = readCache(url); return data ? { data } : null; },
-    async put(record, { signal } = {}) {
+    async put(record, { signal, requestSettled } = {}) {
       signal?.throwIfAborted();
       const { entry, raw } = writeCache(record.url, record.data);
       const cancel = () => {
@@ -278,12 +278,14 @@ export function createCompatibilityCache({ storage = browserStorage(), cacheTtlM
         } catch { /* Storage can be blocked. */ }
       };
       signal?.addEventListener('abort', cancel, { once: true });
+      const detach = () => signal?.removeEventListener('abort', cancel);
+      if (requestSettled) void requestSettled.then(detach, detach);
       try {
         await Promise.resolve();
         signal?.throwIfAborted();
         return { status: 'stored' };
       } finally {
-        signal?.removeEventListener('abort', cancel);
+        if (!requestSettled) detach();
       }
     },
     touchWarm() {},
@@ -324,7 +326,7 @@ export function createApiClient({
             const record = { url: entry.url, data, schemaVersion: 1, revision: createRevision(),
               savedAt, expiresAt: savedAt + WEEK_MS, lastAccessed: savedAt };
             entry.revision = record.revision;
-            return cache.put(record, { signal: entry.controller.signal });
+            return cache.put(record, { signal: entry.controller.signal, requestSettled: entry.requestSettled });
           }).catch(() => {}).then(() => finish(entry, null, data));
         },
         error => {
@@ -338,6 +340,7 @@ export function createApiClient({
 
   function finish(entry, error, data) {
     entry.state = 'settled';
+    entry.resolveSettled();
     if (pending.get(entry.url) === entry) pending.delete(entry.url);
     for (const consumer of entry.consumers) {
       consumer.cleanup();
@@ -358,6 +361,7 @@ export function createApiClient({
           if (pending.get(entry.url) === entry) pending.delete(entry.url);
           if (entry.state === 'queued') queue.splice(queue.indexOf(entry), 1);
           entry.controller.abort();
+          entry.resolveSettled();
         }
       }
       entry.consumers.add(consumer);
@@ -409,6 +413,7 @@ export function createApiClient({
     }
     if (!entry) {
       entry = { url, controller: new AbortController(), consumers: new Set(), state: 'reading' };
+      entry.requestSettled = new Promise(resolve => { entry.resolveSettled = resolve; });
       pending.set(url, entry);
       const current = entry;
       Promise.resolve().then(() => cache.get(url, { signal: current.controller.signal })).catch(error => {

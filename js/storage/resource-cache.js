@@ -251,7 +251,7 @@ export function createResourceCache({
   }
 
   /** @returns {Promise<CacheWriteResult>} */
-  async function put(value, { ifRevision, signal } = {}) {
+  async function put(value, { ifRevision, signal, requestSettled } = {}) {
     if (signal?.aborted) throw abortError();
     if (closed) return { status: 'skipped' };
     const time = now();
@@ -273,20 +273,25 @@ export function createResourceCache({
         admitted = admit(record, acceptedAt);
       };
 
-      if (ifRevision === undefined) publish();
-      if (!persistent) {
-        if (ifRevision !== undefined && matches(previous, ifRevision)) publish();
-        return { status: admitted ? 'memory' : 'skipped' };
-      }
       const cancel = () => {
         if (memory.get(url)?.revision === record.revision) forget(url);
         const lease = retained.get(url);
         if (lease?.record?.revision === record.revision) lease.record = null;
         // Submit cleanup immediately so a later lookup observes it in adapter order.
-        followUp(run('remove', (backend, activeSignal) =>
-          backend.remove(url, { ifRevision: record.revision, signal: activeSignal })));
+        if (persistent) {
+          void track(url, () => run('remove', (backend, activeSignal) =>
+            backend.remove(url, { ifRevision: record.revision, signal: activeSignal })));
+        }
       };
       signal?.addEventListener('abort', cancel, { once: true });
+      const detach = () => signal?.removeEventListener('abort', cancel);
+      if (requestSettled) void requestSettled.then(detach, detach);
+      if (ifRevision === undefined) publish();
+      if (!persistent) {
+        if (ifRevision !== undefined && matches(previous, ifRevision)) publish();
+        if (!requestSettled) detach();
+        return { status: admitted ? 'memory' : 'skipped' };
+      }
       const operation = run('write', (backend, activeSignal) =>
         backend.put(record, { ifRevision, signal: activeSignal }), signal).then(result => {
         const stored = result?.status === 'stored';
@@ -297,7 +302,7 @@ export function createResourceCache({
           }
         }
         return { status: stored ? 'stored' : admitted ? 'memory' : 'skipped' };
-      }).finally(() => signal?.removeEventListener('abort', cancel));
+      }).finally(() => { if (!requestSettled) detach(); });
       return ifRevision === undefined ? operation : trackConditionalMutation(state, mutation, operation, followUp);
     });
   }
