@@ -322,16 +322,39 @@ Use the same origin when switching modes so that the test retains its storage.
    and sentinels survive, and that new API responses avoid localStorage. Switch
    to IndexedDB again with its API requests still blocked and verify the
    previously persisted search can be reopened.
+5. In active IndexedDB, inject quota, access, open, watchdog and
+   transaction-abort failures one at a time. For each, confirm that search
+   remains usable, team edits can be saved or exported, and API responses do not
+   fall back to bulk localStorage writes. Record these as injected results.
+6. Test native IndexedDB disk quota only in a disposable environment with a
+   controllable storage limit. Record how the limit was imposed, the reported
+   error and the cache recovery. Confirm that search, team save and export still
+   work and existing teams and sentinels survive. Reopen the app and check the
+   team and any persisted responses. Leave the result Unverified where no
+   controlled limit is available. Do not exhaust a personal device's disk.
 
-Record the commit, browser and OS versions, device model, test date, outcomes
-for both integrated modes and rollback, and any unverified combinations. Keep
-the manual gate open until evidence is recorded for all three rows.
+The [manual storage QA checklist on #18](https://github.com/EdwinShibuMathew/DexPermuter/issues/18#issuecomment-7523956942)
+has the full steps and expected observations.
 
-| Device and browser | Browser / OS version | Memory recovery | IndexedDB recovery | Rollback |
-| --- | --- | --- | --- | --- |
-| Mac / Safari | Pending | Unverified | Unverified | Unverified |
-| Physical iPhone or iPad / Safari | Pending | Unverified | Unverified | Unverified |
-| Physical Android device / Chrome | Pending | Unverified | Unverified | Unverified |
+Record Pass, Fail or Unverified for each outcome, with observed behavior and any
+setup limitation. Keep injected and native results separate. Keep the manual
+gate open until evidence is recorded for all three devices.
+
+| Field | Mac / Safari | Physical iPhone or iPad / Safari | Physical Android device / Chrome |
+| --- | --- | --- | --- |
+| Commit | Pending | Pending | Pending |
+| Device model | Pending | Pending | Pending |
+| Test date | Pending | Pending | Pending |
+| Browser version | Pending | Pending | Pending |
+| OS version | Pending | Pending | Pending |
+| Memory recovery | Unverified | Unverified | Unverified |
+| IndexedDB recovery | Unverified | Unverified | Unverified |
+| Conflict and export | Unverified | Unverified | Unverified |
+| Offline warm reads | Unverified | Unverified | Unverified |
+| Rollback | Unverified | Unverified | Unverified |
+| Injected IndexedDB faults | Unverified | Unverified | Unverified |
+| Native IndexedDB disk quota | Unverified | Unverified | Unverified |
+| Limitations and unverified combinations | Pending | Pending | Pending |
 
 ## Delivery and rollback
 
