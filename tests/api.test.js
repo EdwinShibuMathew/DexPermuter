@@ -1,6 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { ApiError, STAT_KEYS, createApiClient, describeEvolutionMethod, summarizeEvolution } from '../js/api.js';
+import { ApiError, STAT_KEYS, createApiClient, describeEvolutionMethod, summarizeEvolution, createCompatibilityCache } from '../js/api.js';
+
+function createTestClient({ storage, cacheTtlMs, now, ...options } = {}) {
+  return createApiClient({ ...options, now, cache: createCompatibilityCache({ storage, cacheTtlMs, now }) });
+}
 
 const root = 'https://pokeapi.co/api/v2/';
 const response = data => ({ ok: true, json: async () => data });
@@ -66,13 +70,13 @@ test('malformed resources are not cached and retries recover without refetching 
         calls.set(url, (calls.get(url) || 0) + 1);
         return response(broken && url === root + resource ? invalid : fixtureFor(url));
       } };
-      const client = createApiClient(options);
+      const client = createTestClient(options);
       if (resource === 'pokemon/1/') await assert.rejects(client.getPokemon(1), ApiError);
       else assert.ok((await client.getPokemon(1)).evolutionError);
       assert.equal(storage.getItem(cacheKey(resource)), null);
       broken = false;
       assert.equal((await client.getPokemon(1)).evolutionError, null);
-      assert.equal((await createApiClient(options).getPokemon(1)).bst, 318);
+      assert.equal((await createTestClient(options).getPokemon(1)).bst, 318);
       assert.equal(calls.get(root + resource), 2);
       for (const [url, count] of calls) if (url !== root + resource) assert.equal(count, 1);
     });
@@ -87,22 +91,22 @@ test('old malformed persisted resources are evicted and corrected on the first n
     }
     const calls = [];
     const options = { storage, now: () => 1001, fetchImpl: async url => { calls.push(url); return response(fixtureFor(url)); } };
-    assert.equal((await createApiClient(options).getPokemon(1)).evolutionError, null);
+    assert.equal((await createTestClient(options).getPokemon(1)).evolutionError, null);
     assert.deepEqual(calls, [root + resource]);
-    assert.equal((await createApiClient(options).getPokemon(1)).bst, 318);
+    assert.equal((await createTestClient(options).getPokemon(1)).bst, 318);
     assert.equal(calls.length, 1);
   }
 });
 
 test('nullable species chains and unknown evolution conditions remain usable and cached', async () => {
   const storage = memoryStorage();
-  const client = createApiClient({ storage, fetchImpl: async url => response(url.includes('/pokemon-species/') ? { ...speciesFixture(), evolution_chain: null } : pokemonFixture()) });
+  const client = createTestClient({ storage, fetchImpl: async url => response(url.includes('/pokemon-species/') ? { ...speciesFixture(), evolution_chain: null } : pokemonFixture()) });
   const data = await client.getPokemon(1);
   assert.equal(data.bst, 318);
   assert.match(data.evolutionError, /No evolution chain/);
   assert.ok(storage.getItem(cacheKey('pokemon-species/1/')));
   const chain = { chain: node('bulbasaur', [node('ivysaur', [], [{ trigger: { name: 'future-trigger' }, future_requirement: true, held_item: null }])]) };
-  const evolution = createApiClient({ storage: null, fetchImpl: async () => response(chain) });
+  const evolution = createTestClient({ storage: null, fetchImpl: async () => response(chain) });
   assert.match(summarizeEvolution(await evolution.fetchResource('evolution-chain/1/')), /special evolution method.*additional requirements/);
 });
 
@@ -111,7 +115,7 @@ test('canceling one consumer preserves a coalesced request needed by another', a
   const controller = new AbortController();
   let networkSignal;
   let calls = 0;
-  const client = createApiClient({ storage: null, fetchImpl: async (_, { signal }) => { calls += 1; networkSignal = signal; return { ok: true, json: () => body.promise }; } });
+  const client = createTestClient({ storage: null, fetchImpl: async (_, { signal }) => { calls += 1; networkSignal = signal; return { ok: true, json: () => body.promise }; } });
   const first = client.fetchResource('generation/1/', { signal: controller.signal });
   const canceled = assert.rejects(first, { name: 'AbortError' });
   const retained = client.fetchResource(root + 'generation/1/');
@@ -130,7 +134,7 @@ test('abandoning all consumers drops queued requests and frees the four active s
   let active = 0;
   let maximum = 0;
   let aborted = 0;
-  const client = createApiClient({ storage: null, fetchImpl: (url, { signal }) => {
+  const client = createTestClient({ storage: null, fetchImpl: (url, { signal }) => {
     starts.push(url);
     active += 1;
     maximum = Math.max(maximum, active);
@@ -151,7 +155,7 @@ test('abandoning all consumers drops queued requests and frees the four active s
 
 test('canceling before scheduling or a cache hit starts no network work', async () => {
   let calls = 0;
-  const client = createApiClient({ storage: null, fetchImpl: async () => { calls += 1; return response({ id: 1 }); } });
+  const client = createTestClient({ storage: null, fetchImpl: async () => { calls += 1; return response({ id: 1 }); } });
   const controller = new AbortController();
   controller.abort();
   await assert.rejects(client.fetchResource('generation/1/', { signal: controller.signal }), { name: 'AbortError' });
@@ -173,7 +177,7 @@ test('a coalesced request aborts only when its last signaled consumer leaves', a
   let calls = 0;
   const first = new AbortController();
   const second = new AbortController();
-  const client = createApiClient({ storage: null, fetchImpl: (_, { signal }) => {
+  const client = createTestClient({ storage: null, fetchImpl: (_, { signal }) => {
     calls += 1;
     networkSignal = signal;
     return new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
@@ -200,7 +204,7 @@ test('a canceled body cannot poison caching or delete a replacement pending requ
     const body = bodies[calls++];
     return { ok: true, json: () => body.promise };
   } };
-  const client = createApiClient(options);
+  const client = createTestClient(options);
   const controller = new AbortController();
   const old = assert.rejects(client.fetchResource('generation/1/', { signal: controller.signal }), { name: 'AbortError' });
   await settle();
@@ -216,7 +220,7 @@ test('a canceled body cannot poison caching or delete a replacement pending requ
   bodies[1].resolve({ id: 'current' });
   assert.deepEqual(await replacement, { id: 'current' });
   assert.deepEqual(await joined, { id: 'current' });
-  assert.deepEqual(await createApiClient(options).fetchResource('generation/1/'), { id: 'current' });
+  assert.deepEqual(await createTestClient(options).fetchResource('generation/1/'), { id: 'current' });
   assert.equal(calls, 2);
 });
 
@@ -224,7 +228,7 @@ test('getPokemon propagates cancellation during species and evolution loading', 
   for (const stalled of ['/pokemon-species/', '/evolution-chain/']) {
     const controller = new AbortController();
     const started = deferred();
-    const client = createApiClient({ storage: null, fetchImpl: async (url, { signal }) => {
+    const client = createTestClient({ storage: null, fetchImpl: async (url, { signal }) => {
       if (!url.includes(stalled)) return response(fixtureFor(url));
       started.resolve();
       return { ok: true, json: () => new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true })) };
@@ -245,7 +249,7 @@ test('cached core resources retain shared evolution requests through immediate h
       const evolution = deferred();
       let evolutionCalls = 0;
       let networkSignal;
-      const client = createApiClient({ storage: null, fetchImpl: async (url, { signal }) => {
+      const client = createTestClient({ storage: null, fetchImpl: async (url, { signal }) => {
         if (!url.includes('/evolution-chain/')) return response(fixtureFor(url));
         evolutionCalls += 1;
         networkSignal = signal;
@@ -295,7 +299,7 @@ test('getPokemon refetches missing or expired core entries alongside a valid cac
         storage.setItem(cacheKey(other), JSON.stringify({ savedAt: other === resource ? 500 : 1000, data: fixtureFor(root + other) }));
       }
       const calls = [];
-      const client = createApiClient({ storage, now: () => 1001, cacheTtlMs: 100, fetchImpl: async url => {
+      const client = createTestClient({ storage, now: () => 1001, cacheTtlMs: 100, fetchImpl: async url => {
         calls.push(url);
         return response(fixtureFor(url));
       } });
@@ -318,10 +322,10 @@ test('expired entries are reclaimed after quota exhaustion and caching works acr
   let clock = 1000;
   let calls = 0;
   const options = { storage, now: () => clock, cacheTtlMs: 100, fetchImpl: async () => { calls += 1; return response(pokemonFixture()); } };
-  await createApiClient(options).fetchResource('pokemon/1/');
+  await createTestClient(options).fetchResource('pokemon/1/');
   clock += 100;
-  await createApiClient(options).fetchResource('pokemon/2/');
-  await createApiClient(options).fetchResource('pokemon/2/');
+  await createTestClient(options).fetchResource('pokemon/2/');
+  await createTestClient(options).fetchResource('pokemon/2/');
   assert.equal(calls, 2);
   assert.equal(storage.getItem(cacheKey('pokemon/1/')), null);
   assert.ok(storage.getItem(cacheKey('pokemon/2/')));
@@ -347,7 +351,7 @@ test('quota recovery prunes all invalid owned entries and preserves fresh and un
     if (storage.length >= 7) throw new DOMException('Full', 'QuotaExceededError');
     save(key, value);
   };
-  const client = createApiClient({ storage, now: () => 1001, cacheTtlMs: 100, fetchImpl: async () => response(pokemonFixture()) });
+  const client = createTestClient({ storage, now: () => 1001, cacheTtlMs: 100, fetchImpl: async () => response(pokemonFixture()) });
   await client.fetchResource('pokemon/6/');
   assert.equal(writes, 2);
   for (const id of [1, 2, 3, 4]) assert.equal(storage.getItem(cacheKey(`pokemon/${id}/`)), null);
@@ -364,7 +368,7 @@ test('invalid persisted envelopes are removed on read, including null and future
     const remove = storage.removeItem;
     let removed = false;
     storage.removeItem = key => { if (key === cacheKey('pokemon/1/')) removed = true; remove(key); };
-    const client = createApiClient({ storage, now: () => 1001, fetchImpl: async () => response(pokemonFixture()) });
+    const client = createTestClient({ storage, now: () => 1001, fetchImpl: async () => response(pokemonFixture()) });
     assert.equal((await client.fetchResource('pokemon/1/')).name, 'bulbasaur');
     assert.equal(removed, true);
   }
@@ -383,7 +387,7 @@ test('persistent failures retry at most once and retain memory caching and fresh
     let writes = 0;
     let calls = 0;
     storage.setItem = () => { writes += 1; throw new Error('Full'); };
-    const client = createApiClient({ storage, now: () => 1001, fetchImpl: async () => { calls += 1; return response(pokemonFixture()); } });
+    const client = createTestClient({ storage, now: () => 1001, fetchImpl: async () => { calls += 1; return response(pokemonFixture()); } });
     await client.fetchResource('pokemon/1/');
     await client.fetchResource('pokemon/1/');
     assert.equal(calls, 1);
@@ -405,7 +409,7 @@ test('pruning an old persisted copy preserves a newer memory response if the ret
     remove(key);
   };
   storage.setItem = () => { writes += 1; throw new Error('Full'); };
-  const client = createApiClient({ storage, now: () => 1001, cacheTtlMs: 100, fetchImpl: async () => { calls += 1; return response(pokemonFixture()); } });
+  const client = createTestClient({ storage, now: () => 1001, cacheTtlMs: 100, fetchImpl: async () => { calls += 1; return response(pokemonFixture()); } });
   await client.fetchResource('pokemon/1/');
   await client.fetchResource('pokemon/1/');
   assert.equal(calls, 1);
@@ -415,7 +419,7 @@ test('pruning an old persisted copy preserves a newer memory response if the ret
 
 test('coalesces matching in-flight URLs and caches in memory', async () => {
   let calls = 0;
-  const client = createApiClient({ storage: null, fetchImpl: async () => { calls += 1; return response({ id: 1 }); } });
+  const client = createTestClient({ storage: null, fetchImpl: async () => { calls += 1; return response({ id: 1 }); } });
   const results = await Promise.all([client.fetchResource('generation/1/'), client.fetchResource(root + 'generation/1/')]);
   assert.deepEqual(results, [{ id: 1 }, { id: 1 }]);
   await client.fetchResource('generation/1/');
@@ -427,10 +431,10 @@ test('persists across clients, then expires cached responses', async () => {
   let calls = 0;
   let clock = 1000;
   const options = { storage, now: () => clock, cacheTtlMs: 100, fetchImpl: async () => response({ calls: ++calls }) };
-  await createApiClient(options).fetchResource('generation/1/');
-  assert.deepEqual(await createApiClient(options).fetchResource('generation/1/'), { calls: 1 });
+  await createTestClient(options).fetchResource('generation/1/');
+  assert.deepEqual(await createTestClient(options).fetchResource('generation/1/'), { calls: 1 });
   clock += 100;
-  assert.deepEqual(await createApiClient(options).fetchResource('generation/1/'), { calls: 2 });
+  assert.deepEqual(await createTestClient(options).fetchResource('generation/1/'), { calls: 2 });
 });
 
 test('corrupt or blocked storage does not prevent requests or memory caching', async () => {
@@ -439,7 +443,7 @@ test('corrupt or blocked storage does not prevent requests or memory caching', a
     { getItem() { throw new Error('Blocked'); }, setItem() { throw new Error('Blocked'); } },
   ]) {
     let calls = 0;
-    const client = createApiClient({ storage, fetchImpl: async () => { calls += 1; return response({ id: 1 }); } });
+    const client = createTestClient({ storage, fetchImpl: async () => { calls += 1; return response({ id: 1 }); } });
     await client.fetchResource('generation/1/');
     await client.fetchResource('generation/1/');
     assert.equal(calls, 1);
@@ -449,7 +453,7 @@ test('corrupt or blocked storage does not prevent requests or memory caching', a
 test('limits actual requests globally and releases slots after failures', async () => {
   let active = 0;
   let maximum = 0;
-  const client = createApiClient({ storage: null, concurrency: 4, fetchImpl: async url => {
+  const client = createTestClient({ storage: null, concurrency: 4, fetchImpl: async url => {
     active += 1;
     maximum = Math.max(maximum, active);
     await new Promise(resolve => setTimeout(resolve, 2));
@@ -465,7 +469,7 @@ test('limits actual requests globally and releases slots after failures', async 
 
 test('reports 404 and network errors and does not cache failures', async () => {
   let calls = 0;
-  const client = createApiClient({ storage: null, fetchImpl: async () => {
+  const client = createTestClient({ storage: null, fetchImpl: async () => {
     calls += 1;
     if (calls === 1) return { ok: false, status: 404 };
     if (calls === 2) throw new Error('Offline');
@@ -480,7 +484,7 @@ test('reports 404 and network errors and does not cache failures', async () => {
 test('timeouts include response-body reads, abort, and release the queue', async () => {
   let calls = 0;
   let aborted = false;
-  const client = createApiClient({ storage: null, concurrency: 1, timeoutMs: 15, fetchImpl: async (_, { signal }) => {
+  const client = createTestClient({ storage: null, concurrency: 1, timeoutMs: 15, fetchImpl: async (_, { signal }) => {
     calls += 1;
     if (calls > 1) return response({ id: 2 });
     signal.addEventListener('abort', () => { aborted = true; });
@@ -494,13 +498,13 @@ test('timeouts include response-body reads, abort, and release the queue', async
 });
 
 test('rejects unexpected resource origins and invalid top-level JSON', async () => {
-  const client = createApiClient({ storage: null, fetchImpl: async () => response([]) });
+  const client = createTestClient({ storage: null, fetchImpl: async () => response([]) });
   await assert.rejects(client.fetchResource('https://example.com/api/v2/generation/1/'), /unexpected/);
   await assert.rejects(client.fetchResource('generation/1/'), /invalid data/);
 });
 
 test('normalizes names, type order, abilities, six stats, and BST', async () => {
-  const client = createApiClient({ storage: null, fetchImpl: async url => {
+  const client = createTestClient({ storage: null, fetchImpl: async url => {
     if (url.includes('/pokemon/')) return response(pokemonFixture());
     if (url.includes('/pokemon-species/')) return response({ name: 'bulbasaur', names: [{ language: { name: 'en' }, name: 'Bulbasaur' }], evolution_chain: { url: root + 'evolution-chain/1/' } });
     return response({ chain: node('bulbasaur', [node('ivysaur', [], [level(16)])]) });
@@ -518,7 +522,7 @@ test('normalizes names, type order, abilities, six stats, and BST', async () => 
 test('normalizes shuffled stats and empty abilities without changing the resource', async () => {
   const pokemon = { ...pokemonFixture(), stats: pokemonFixture().stats.reverse(), abilities: [] };
   const original = structuredClone(pokemon);
-  const client = createApiClient({ storage: null, fetchImpl: async url => response(url.includes('/pokemon/') ? pokemon : fixtureFor(url)) });
+  const client = createTestClient({ storage: null, fetchImpl: async url => response(url.includes('/pokemon/') ? pokemon : fixtureFor(url)) });
   const data = await client.getPokemon(1);
   assert.deepEqual(data.stats, STAT_KEYS.map((key, index) => ({ key, value: [45, 49, 49, 65, 65, 45][index] })));
   assert.equal(data.bst, 318);
@@ -530,7 +534,7 @@ test('normalizes shuffled stats and empty abilities without changing the resourc
 test('species or chain failure preserves core data and can be retried', async () => {
   for (const failedEndpoint of ['/pokemon-species/', '/evolution-chain/']) {
     let fail = true;
-    const client = createApiClient({ storage: null, fetchImpl: async url => {
+    const client = createTestClient({ storage: null, fetchImpl: async url => {
       if (fail && url.includes(failedEndpoint)) throw new Error('Offline');
       if (url.includes('/pokemon/')) return response(pokemonFixture());
       if (url.includes('/pokemon-species/')) return response({ name: 'bulbasaur', names: [], evolution_chain: { url: root + 'evolution-chain/1/' } });
@@ -547,7 +551,7 @@ test('species or chain failure preserves core data and can be retried', async ()
 });
 
 test('core failures and incomplete stats reject the card', async () => {
-  const client = createApiClient({ storage: null, fetchImpl: async url => {
+  const client = createTestClient({ storage: null, fetchImpl: async url => {
     if (url.includes('/pokemon/')) return response({ ...pokemonFixture(), stats: [] });
     return response({});
   } });
@@ -577,4 +581,391 @@ test('trade/item, zero-valued stat relations, regional forms, and unknown condit
   assert.match(describeEvolutionMethod({ ...level(20), future_requirement: true }), /additional requirements/);
   assert.match(describeEvolutionMethod({ trigger: { name: 'future-trigger' } }), /special evolution method/);
   assert.match(describeEvolutionMethod({ ...level(25), condition_expression: { percentage_chance: 1, variables: [{ name: 'encryption-constant' }] } }), /Encryption Constant condition \(1% of cases\)/);
+});
+
+test('cache reads coalesce and abandoned reads cannot start network requests', async () => {
+  const read = deferred();
+  let requests = 0;
+  let reads = 0;
+  const cache = {
+    peek: () => null,
+    get: () => { reads += 1; return read.promise; },
+    put: async () => {},
+    retain: () => ({}), release: () => {},
+  };
+  const client = createApiClient({ cache, fetchImpl: async () => { requests += 1; return response({ id: 1 }); } });
+  const a = new AbortController();
+  const b = new AbortController();
+  const first = assert.rejects(client.fetchResource('generation/1/', { signal: a.signal }), { name: 'AbortError' });
+  const second = assert.rejects(client.fetchResource('generation/1/', { signal: b.signal }), { name: 'AbortError' });
+  await settle();
+  assert.equal(reads, 1);
+  a.abort();
+  b.abort();
+  await Promise.all([first, second]);
+  read.resolve(null);
+  await settle();
+  assert.equal(requests, 0);
+});
+
+test('pending cache writes do not occupy network slots and results await write settlement', async () => {
+  const write = deferred();
+  const started = deferred();
+  const calls = [];
+  const cache = {
+    peek: () => null, get: async () => null,
+    put: async record => {
+      if (record.url.endsWith('/1/')) { started.resolve(); await write.promise; }
+    },
+    retain: () => ({}), release: () => {},
+  };
+  const client = createApiClient({ cache, concurrency: 1, fetchImpl: async url => {
+    calls.push(url);
+    return response({ url });
+  } });
+  let completed = false;
+  const first = client.fetchResource('generation/1/').then(() => { completed = true; });
+  try {
+    await started.promise;
+    await client.fetchResource('generation/2/');
+    assert.equal(calls.length, 2);
+    assert.equal(completed, false);
+  } finally {
+    write.resolve();
+    await first;
+  }
+});
+
+test('new consumers join a pending write even after memory publication', async () => {
+  const write = deferred();
+  const published = deferred();
+  let stored;
+  let calls = 0;
+  const cache = {
+    peek: () => stored ?? null, get: async () => null,
+    put: async record => { stored = record; published.resolve(); await write.promise; },
+    retain: () => ({}), release: () => {},
+  };
+  const client = createApiClient({ cache, fetchImpl: async () => { calls += 1; return response({ id: 1 }); } });
+  const first = client.fetchResource('generation/1/');
+  await published.promise;
+  let completed = false;
+  const second = client.fetchResource('generation/1/').then(() => { completed = true; });
+  try {
+    await settle();
+    assert.equal(completed, false);
+    assert.equal(calls, 1);
+  } finally {
+    write.resolve();
+    await Promise.all([first, second]);
+  }
+});
+
+test('late cache reads cannot disturb a replacement request', async () => {
+  const reads = [deferred(), deferred()];
+  const controller = new AbortController();
+  let index = 0;
+  let requests = 0;
+  const cache = {
+    peek: () => null,
+    get: () => reads[index++].promise,
+    put: async () => {},
+    retain: () => ({}), release: () => {},
+  };
+  const client = createApiClient({ cache, fetchImpl: async () => { requests += 1; return response({ id: 2 }); } });
+  const old = assert.rejects(client.fetchResource('generation/1/', { signal: controller.signal }), { name: 'AbortError' });
+  await settle();
+  controller.abort();
+  const current = client.fetchResource('generation/1/');
+  await old;
+  await settle();
+  reads[0].resolve({ data: { id: 'obsolete' } });
+  await settle();
+  assert.equal(requests, 0);
+  reads[1].resolve(null);
+  assert.deepEqual(await current, { id: 2 });
+  assert.equal(requests, 1);
+});
+
+test('canceling the final consumer aborts the cache write and removes only its revision', async () => {
+  const { createResourceCache } = await import('../js/storage/resource-cache.js');
+  const held = deferred();
+  const started = deferred();
+  const values = new Map();
+  let activeSignal;
+  const adapter = {
+    async put(record, { signal }) {
+      activeSignal = signal;
+      started.resolve();
+      await held.promise;
+      values.set(record.url, record);
+      return { status: 'stored' };
+    },
+    async remove(url, { ifRevision }) {
+      await held.promise;
+      if (values.get(url)?.revision !== ifRevision) return false;
+      values.delete(url);
+      return true;
+    },
+    get: async url => values.get(url) ?? null,
+    settled: async () => {}, close: async () => {},
+  };
+  const cache = createResourceCache({ validateResource: () => true, adapter });
+  const client = createApiClient({ cache, fetchImpl: async () => response({ id: 1 }) });
+  const controller = new AbortController();
+  const result = assert.rejects(client.fetchResource('generation/1/', { signal: controller.signal }), { name: 'AbortError' });
+  await started.promise;
+  controller.abort();
+  await result;
+  assert.equal(activeSignal.aborted, true);
+  assert.equal(cache.peek(root + 'generation/1/'), null);
+  held.resolve();
+  await cache.settled();
+  assert.equal(values.size, 0);
+  await cache.close();
+});
+
+for (const timing of ['during write', 'after write']) {
+  test(`settled waits for cancellation cleanup ${timing}`, async () => {
+    const { createResourceCache } = await import('../js/storage/resource-cache.js');
+    const started = deferred();
+    const write = deferred();
+    const removalStarted = deferred();
+    const removal = deferred();
+    const putFinished = deferred();
+    const releaseApiWrite = deferred();
+    let stored;
+    const adapter = {
+      get: async () => null,
+      async put(record) {
+        started.resolve();
+        await write.promise;
+        stored = record;
+        return { status: 'stored' };
+      },
+      async remove(_url, { ifRevision }) {
+        removalStarted.resolve();
+        await removal.promise;
+        if (stored?.revision !== ifRevision) return false;
+        stored = null;
+        return true;
+      },
+      settled: async () => {}, close: async () => {},
+    };
+    const cache = createResourceCache({ validateResource: () => true, adapter });
+    if (timing === 'after write') {
+      const put = cache.put;
+      cache.put = async (...args) => {
+        const result = await put(...args);
+        putFinished.resolve();
+        await releaseApiWrite.promise;
+        return result;
+      };
+    }
+    const controller = new AbortController();
+    const client = createApiClient({ cache, fetchImpl: async () => response({ id: 1 }) });
+    const result = assert.rejects(client.fetchResource('generation/1/', { signal: controller.signal }), { name: 'AbortError' });
+    try {
+      await started.promise;
+      if (timing === 'after write') {
+        write.resolve();
+        await putFinished.promise;
+        await settle();
+      }
+      let done = false;
+      const snapshot = cache.settled().then(() => { done = true; });
+      await settle();
+      assert.equal(done, false);
+      controller.abort();
+      await result;
+      await removalStarted.promise;
+      write.resolve();
+      releaseApiWrite.resolve();
+      await settle();
+      assert.equal(done, false);
+      removal.resolve();
+      await snapshot;
+      assert.equal(stored, null);
+    } finally {
+      write.resolve();
+      removal.resolve();
+      releaseApiWrite.resolve();
+      await cache.close();
+    }
+  });
+}
+
+for (const mode of ['memory', 'fallback', 'persistent']) {
+  test(`cancellation through API settlement cleans the ${mode} cache revision`, async () => {
+    const { createResourceCache } = await import('../js/storage/resource-cache.js');
+    const controller = new AbortController();
+    const values = new Map();
+    const adapter = mode === 'memory' ? undefined : {
+      get: async url => values.get(url) ?? null,
+      async put(record) {
+        if (mode === 'fallback') throw new Error('unavailable');
+        values.set(record.url, record);
+        return { status: 'stored' };
+      },
+      async remove(url, { ifRevision }) {
+        if (values.get(url)?.revision !== ifRevision) return false;
+        return values.delete(url);
+      },
+      settled: async () => {}, close: async () => {},
+    };
+    const cache = createResourceCache({ validateResource: () => true, adapter });
+    const originalPut = cache.put;
+    cache.put = (...args) => {
+      const write = originalPut(...args);
+      if (mode === 'memory') queueMicrotask(() => controller.abort());
+      else void write.then(() => controller.abort());
+      return write;
+    };
+    const url = root + 'generation/1/';
+    const lease = cache.retain([url]);
+    const client = createApiClient({ cache, fetchImpl: async () => response({ id: 1 }) });
+    await assert.rejects(client.fetchResource(url, { signal: controller.signal }), { name: 'AbortError' });
+    await cache.settled();
+    assert.equal(cache.peek(url), null);
+    assert.equal(values.has(url), false);
+    cache.put = originalPut;
+    assert.deepEqual(await client.fetchResource(url), { id: 1 });
+    assert.ok(cache.peek(url));
+    cache.release(lease);
+    await cache.close();
+  });
+}
+
+test('aborting after API completion retains the cached response', async () => {
+  const { createResourceCache } = await import('../js/storage/resource-cache.js');
+  const cache = createResourceCache({ validateResource: () => true });
+  const controller = new AbortController();
+  const client = createApiClient({ cache, fetchImpl: async () => response({ id: 1 }) });
+  await client.fetchResource('generation/1/', { signal: controller.signal });
+  controller.abort();
+  assert.ok(cache.peek(root + 'generation/1/'));
+  await cache.close();
+});
+
+test('one remaining consumer keeps a shared cache write alive', async () => {
+  const held = deferred();
+  const started = deferred();
+  let signal;
+  const cache = {
+    peek: () => null, get: async () => null,
+    async put(_record, options) { signal = options.signal; started.resolve(); await held.promise; },
+    retain: () => ({}), release: () => {},
+  };
+  const client = createApiClient({ cache, fetchImpl: async () => response({ id: 1 }) });
+  const controller = new AbortController();
+  const canceled = assert.rejects(client.fetchResource('generation/1/', { signal: controller.signal }), { name: 'AbortError' });
+  const survivor = client.fetchResource('generation/1/');
+  await started.promise;
+  controller.abort();
+  await canceled;
+  assert.equal(signal.aborted, false);
+  held.resolve();
+  assert.deepEqual(await survivor, { id: 1 });
+});
+
+test('warm core joins pending writes while subscribing to evolution synchronously', async () => {
+  const { createResourceCache } = await import('../js/storage/resource-cache.js');
+  const held = deferred();
+  const started = deferred();
+  const evolution = deferred();
+  const evolutionStarted = deferred();
+  const adapter = {
+    async put(value) {
+      if (value.url.includes('/pokemon/')) { started.resolve(); await held.promise; }
+      return { status: 'stored' };
+    },
+    get: async () => null, settled: async () => {}, close: async () => {},
+  };
+  const cache = createResourceCache({ adapter, validateResource: () => true });
+  const client = createApiClient({ cache, fetchImpl: async url => {
+    if (url.includes('/evolution-chain/')) { evolutionStarted.resolve(); return { ok: true, json: () => evolution.promise }; }
+    return response(fixtureFor(url));
+  } });
+  const first = client.getPokemon(1);
+  await started.promise;
+  await settle();
+  let finished = false;
+  const second = client.getPokemon(1).then(value => { finished = true; return value; });
+  try {
+    await evolutionStarted.promise;
+    evolution.resolve({ chain: node('bulbasaur') });
+    await settle();
+    assert.equal(finished, false);
+  } finally {
+    held.resolve();
+    evolution.resolve({ chain: node('bulbasaur') });
+    await Promise.all([first, second]);
+    await cache.close();
+  }
+});
+
+test('warm API hits schedule persistent touches without renewing expiry', async () => {
+  const { createResourceCache } = await import('../js/storage/resource-cache.js');
+  let clock = 100;
+  const rows = new Map();
+  const touches = [];
+  const adapter = {
+    async put(value, { ifRevision } = {}) {
+      if (ifRevision) touches.push(value);
+      rows.set(value.url, value);
+      return { status: 'stored' };
+    },
+    get: async url => rows.get(url) ?? null,
+    settled: async () => {}, close: async () => {},
+  };
+  const cache = createResourceCache({ adapter, now: () => clock, validateResource: () => true });
+  const client = createApiClient({ cache, now: () => clock, fetchImpl: async () => response({ id: 1 }) });
+  await client.fetchResource('generation/1/');
+  clock = 200;
+  await client.fetchResource('generation/1/');
+  await cache.settled();
+  assert.equal(touches.length, 1);
+  assert.equal(touches[0].lastAccessed, 200);
+  assert.equal(touches[0].expiresAt, 100 + 604800000);
+  await cache.close();
+});
+
+test('cancellation cleanup preserves a newer persistent and memory revision', async () => {
+  const { createResourceCache } = await import('../js/storage/resource-cache.js');
+  const held = deferred();
+  const started = deferred();
+  const url = root + 'generation/1/';
+  let saved;
+  const adapter = {
+    async put(record) {
+      if (record.revision === 'abandoned') { started.resolve(); await held.promise; }
+      saved = record;
+      return { status: 'stored' };
+    },
+    async remove(_url, { ifRevision }) {
+      await held.promise;
+      if (saved?.revision !== ifRevision) return false;
+      saved = null;
+      return true;
+    },
+    get: async () => saved,
+    settled: async () => {}, close: async () => {},
+  };
+  const now = () => 100;
+  const cache = createResourceCache({ adapter, now, validateResource: () => true });
+  const client = createApiClient({ cache, now, createRevision: () => 'abandoned', fetchImpl: async () => response({ id: 1 }) });
+  const controller = new AbortController();
+  const request = assert.rejects(client.fetchResource(url, { signal: controller.signal }), { name: 'AbortError' });
+  await started.promise;
+  controller.abort();
+  await request;
+  held.resolve();
+  await settle();
+  const replacement = { url, data: { id: 2 }, schemaVersion: 1, revision: 'newer', savedAt: 100,
+    expiresAt: 100 + 604800000, lastAccessed: 100 };
+  await cache.put(replacement);
+  await cache.settled();
+  assert.equal(cache.peek(url).revision, 'newer');
+  assert.equal(saved.revision, 'newer');
+  await cache.close();
 });

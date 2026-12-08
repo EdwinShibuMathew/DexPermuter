@@ -208,66 +208,8 @@ function normalizePokemon(number, pokemon, species) {
   };
 }
 
-/** Dependencies can be supplied for offline tests; browser defaults need no setup. */
-export function createApiClient({
-  fetchImpl = (...args) => globalThis.fetch(...args),
-  storage = browserStorage(),
-  concurrency = 4,
-  timeoutMs = 10_000,
-  cacheTtlMs = WEEK_MS,
-  now = Date.now,
-} = {}) {
-  if (!Number.isInteger(concurrency) || concurrency < 1) throw new RangeError('Concurrency must be a positive integer.');
-  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) throw new RangeError('Timeout must be positive.');
+export function createCompatibilityCache({ storage = browserStorage(), cacheTtlMs = WEEK_MS, now = Date.now } = {}) {
   const memory = new Map();
-  const pending = new Map();
-  const queue = [];
-  let active = 0;
-
-  function pump() {
-    while (active < concurrency && queue.length) {
-      const entry = queue.shift();
-      entry.state = 'active';
-      active += 1;
-      Promise.resolve().then(() => request(entry.url, entry.controller)).then(
-        data => finish(entry, null, data),
-        error => finish(entry, error),
-      ).finally(() => {
-        active -= 1;
-        pump();
-      });
-    }
-  }
-
-  function finish(entry, error, data) {
-    entry.state = 'settled';
-    if (pending.get(entry.url) === entry) pending.delete(entry.url);
-    for (const consumer of entry.consumers) {
-      consumer.cleanup();
-      if (error) consumer.reject(error);
-      else consumer.resolve(data);
-    }
-    entry.consumers.clear();
-  }
-
-  function subscribe(entry, signal) {
-    return new Promise((resolve, reject) => {
-      const consumer = { resolve, reject, cleanup: () => signal?.removeEventListener('abort', cancel) };
-      function cancel() {
-        consumer.cleanup();
-        entry.consumers.delete(consumer);
-        reject(new DOMException('The request was canceled.', 'AbortError'));
-        if (!entry.consumers.size) {
-          if (pending.get(entry.url) === entry) pending.delete(entry.url);
-          if (entry.state === 'queued') queue.splice(queue.indexOf(entry), 1);
-          entry.controller.abort();
-        }
-      }
-      entry.consumers.add(consumer);
-      signal?.addEventListener('abort', cancel, { once: true });
-    });
-  }
-
   function evictCache(url) {
     memory.delete(url);
     try { storage?.removeItem(CACHE_PREFIX + url); } catch { /* Storage can be blocked. */ }
@@ -310,14 +252,121 @@ export function createApiClient({
 
   function writeCache(url, data) {
     const entry = { savedAt: now(), data };
+    const raw = JSON.stringify(entry);
     memory.set(url, entry);
-    if (!storage) return;
-    try { storage.setItem(CACHE_PREFIX + url, JSON.stringify(entry)); } catch {
-      try {
-        pruneStorage();
-        storage.setItem(CACHE_PREFIX + url, JSON.stringify(entry));
-      } catch { /* In-memory caching remains available when storage is full or blocked. */ }
+    if (storage) {
+      try { storage.setItem(CACHE_PREFIX + url, raw); } catch {
+        try {
+          pruneStorage();
+          storage.setItem(CACHE_PREFIX + url, raw);
+        } catch { /* In-memory caching remains available when storage is full or blocked. */ }
+      }
     }
+    return { entry, raw };
+  }
+
+  return {
+    peek(url) { const data = readCache(url); return data ? { data } : null; },
+    async get(url) { const data = readCache(url); return data ? { data } : null; },
+    async put(record, { signal, requestSettled } = {}) {
+      signal?.throwIfAborted();
+      const { entry, raw } = writeCache(record.url, record.data);
+      const cancel = () => {
+        if (memory.get(record.url) === entry) memory.delete(record.url);
+        try {
+          if (storage?.getItem(CACHE_PREFIX + record.url) === raw) storage.removeItem(CACHE_PREFIX + record.url);
+        } catch { /* Storage can be blocked. */ }
+      };
+      signal?.addEventListener('abort', cancel, { once: true });
+      const detach = () => signal?.removeEventListener('abort', cancel);
+      if (requestSettled) void requestSettled.then(detach, detach);
+      try {
+        await Promise.resolve();
+        signal?.throwIfAborted();
+        return { status: 'stored' };
+      } finally {
+        if (!requestSettled) detach();
+      }
+    },
+    touchWarm() {},
+    retain() { return {}; },
+    release() {},
+  };
+}
+
+/** Dependencies can be supplied for offline tests; browser defaults need no setup. */
+export function createApiClient({
+  fetchImpl = (...args) => globalThis.fetch(...args),
+  cache = createCompatibilityCache(),
+  concurrency = 4,
+  timeoutMs = 10_000,
+  now = Date.now,
+  createRevision = () => globalThis.crypto.randomUUID(),
+} = {}) {
+  if (!Number.isInteger(concurrency) || concurrency < 1) throw new RangeError('Concurrency must be a positive integer.');
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) throw new RangeError('Timeout must be positive.');
+  const pending = new Map();
+  const queue = [];
+  let active = 0;
+
+  function pump() {
+    while (active < concurrency && queue.length) {
+      const entry = queue.shift();
+      entry.state = 'active';
+      active += 1;
+      Promise.resolve().then(() => request(entry.url, entry.controller)).then(
+        data => {
+          active -= 1;
+          pump();
+          if (pending.get(entry.url) !== entry || !entry.consumers.size) return;
+          entry.state = 'writing';
+          Promise.resolve().then(() => {
+            if (pending.get(entry.url) !== entry || !entry.consumers.size) return;
+            const savedAt = now();
+            const record = { url: entry.url, data, schemaVersion: 1, revision: createRevision(),
+              savedAt, expiresAt: savedAt + WEEK_MS, lastAccessed: savedAt };
+            entry.revision = record.revision;
+            return cache.put(record, { signal: entry.controller.signal, requestSettled: entry.requestSettled });
+          }).catch(() => {}).then(() => finish(entry, null, data));
+        },
+        error => {
+          active -= 1;
+          pump();
+          finish(entry, error);
+        },
+      );
+    }
+  }
+
+  function finish(entry, error, data) {
+    entry.state = 'settled';
+    entry.resolveSettled();
+    if (pending.get(entry.url) === entry) pending.delete(entry.url);
+    for (const consumer of entry.consumers) {
+      consumer.cleanup();
+      if (error) consumer.reject(error);
+      else consumer.resolve(data);
+    }
+    entry.consumers.clear();
+  }
+
+  function subscribe(entry, signal) {
+    return new Promise((resolve, reject) => {
+      const consumer = { resolve, reject, cleanup: () => signal?.removeEventListener('abort', cancel) };
+      function cancel() {
+        consumer.cleanup();
+        entry.consumers.delete(consumer);
+        reject(new DOMException('The request was canceled.', 'AbortError'));
+        if (!entry.consumers.size) {
+          if (pending.get(entry.url) === entry) pending.delete(entry.url);
+          if (entry.state === 'queued') queue.splice(queue.indexOf(entry), 1);
+          entry.controller.abort();
+          entry.resolveSettled();
+        }
+      }
+      entry.consumers.add(consumer);
+      signal?.addEventListener('abort', cancel, { once: true });
+    });
   }
 
   async function request(url, controller) {
@@ -342,7 +391,6 @@ export function createApiClient({
       ]);
       signal.throwIfAborted();
       validateResource(url, data);
-      writeCache(url, data);
       return data;
     } catch (error) {
       if (signal.aborted) throw signal.reason;
@@ -357,16 +405,31 @@ export function createApiClient({
   async function fetchResource(resource, { signal } = {}) {
     signal?.throwIfAborted();
     const url = resourceUrl(resource);
-    const cached = readCache(url);
-    if (cached) return cached;
     let entry = pending.get(url);
+    const cached = entry ? null : cache.peek(url);
+    if (cached) {
+      cache.touchWarm?.(url);
+      return cached.data;
+    }
     if (!entry) {
-      entry = { url, controller: new AbortController(), consumers: new Set(), state: 'queued' };
+      entry = { url, controller: new AbortController(), consumers: new Set(), state: 'reading' };
+      entry.requestSettled = new Promise(resolve => { entry.resolveSettled = resolve; });
       pending.set(url, entry);
-      queue.push(entry);
+      const current = entry;
+      Promise.resolve().then(() => cache.get(url, { signal: current.controller.signal })).catch(error => {
+        if (current.controller.signal.aborted) throw error;
+        return null;
+      }).then(record => {
+        if (pending.get(url) !== current || !current.consumers.size) return;
+        if (record) finish(current, null, record.data);
+        else {
+          current.state = 'queued';
+          queue.push(current);
+          pump();
+        }
+      }, error => finish(current, error));
     }
     const promise = subscribe(entry, signal);
-    pump();
     return promise;
   }
 
@@ -374,26 +437,50 @@ export function createApiClient({
     validateDexNumber(number);
     signal?.throwIfAborted();
     const resources = [`pokemon/${number}/`, `pokemon-species/${number}/`];
-    const cached = resources.map(resource => readCache(resourceUrl(resource)));
-    // With cached core data, subscribe to evolution before search handoff cancels
-    // the old consumer. Even awaiting fulfilled promises would create a gap.
-    const [pokemonResult, speciesResult] = cached.every(Boolean)
-      ? cached.map(value => ({ status: 'fulfilled', value }))
-      : await Promise.allSettled(resources.map(resource => fetchResource(resource, { signal })));
-    signal?.throwIfAborted();
-    if (pokemonResult.status === 'rejected') throw pokemonResult.reason;
-    const species = speciesResult.status === 'fulfilled' ? speciesResult.value : null;
-    const data = normalizePokemon(number, pokemonResult.value, species);
+    const urls = resources.map(resourceUrl);
+    const lease = cache.retain(urls);
     try {
-      if (speciesResult.status === 'rejected') throw speciesResult.reason;
-      if (!species?.evolution_chain?.url) throw new ApiError('No evolution chain was provided by PokéAPI.');
-      data.evolution = summarizeEvolution(await fetchResource(species.evolution_chain.url, { signal }));
-    } catch (error) {
-      if (signal?.aborted || error.name === 'AbortError') throw error;
-      data.evolutionError = error.message || 'Evolution information could not be loaded.';
+      const cached = urls.map(url => cache.peek(url));
+      const canUseWarm = cached.every((record, index) => {
+        const entry = pending.get(urls[index]);
+        return record && (!entry || (entry.state === 'writing' && entry.revision === record.revision));
+      });
+      let coreWrites = [];
+      let pokemonResult;
+      let speciesResult;
+      if (canUseWarm) {
+        coreWrites = urls.map((url, index) => {
+          const entry = pending.get(url);
+          if (!entry) {
+            cache.touchWarm?.(url);
+            return Promise.resolve();
+          }
+          return subscribe(entry, signal).then(() => cache.touchWarm?.(url));
+        });
+        // Observe rejections immediately while evolution is in flight.
+        coreWrites.forEach(promise => { void promise.catch(() => {}); });
+        [pokemonResult, speciesResult] = cached.map(record => ({ status: 'fulfilled', value: record.data }));
+      } else {
+        [pokemonResult, speciesResult] = await Promise.allSettled(resources.map(resource => fetchResource(resource, { signal })));
+      }
+      signal?.throwIfAborted();
+      if (pokemonResult.status === 'rejected') throw pokemonResult.reason;
+      const species = speciesResult.status === 'fulfilled' ? speciesResult.value : null;
+      const data = normalizePokemon(number, pokemonResult.value, species);
+      try {
+        if (speciesResult.status === 'rejected') throw speciesResult.reason;
+        if (!species?.evolution_chain?.url) throw new ApiError('No evolution chain was provided by PokéAPI.');
+        data.evolution = summarizeEvolution(await fetchResource(species.evolution_chain.url, { signal }));
+      } catch (error) {
+        if (signal?.aborted || error.name === 'AbortError') throw error;
+        data.evolutionError = error.message || 'Evolution information could not be loaded.';
+      }
+      await Promise.all(coreWrites);
+      signal?.throwIfAborted();
+      return data;
+    } finally {
+      cache.release(lease);
     }
-    signal?.throwIfAborted();
-    return data;
   }
 
   return { fetchResource, getPokemon };

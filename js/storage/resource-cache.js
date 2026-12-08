@@ -185,6 +185,11 @@ export function createResourceCache({
       backend.put(record, { ifRevision: record.revision, signal }));
   }
 
+  function touchWarm(url) {
+    const record = peek(url);
+    if (record && persistent) void track(url, () => touch(record));
+  }
+
   async function get(url, { signal } = {}) {
     if (signal?.aborted) throw abortError();
     if (closed || !isCanonicalCacheUrl(url)) return null;
@@ -246,7 +251,8 @@ export function createResourceCache({
   }
 
   /** @returns {Promise<CacheWriteResult>} */
-  async function put(value, { ifRevision } = {}) {
+  async function put(value, { ifRevision, signal, requestSettled } = {}) {
+    if (signal?.aborted) throw abortError();
     if (closed) return { status: 'skipped' };
     const time = now();
     const url = value?.url;
@@ -260,6 +266,7 @@ export function createResourceCache({
     return track(url, async (state, followUp) => {
       const mutation = ++nextMutation;
       let admitted = false;
+      let cleanup;
       const publish = () => {
         const acceptedAt = now();
         if (closed || state.latest > mutation || !fresh(record, acceptedAt)) return;
@@ -267,13 +274,38 @@ export function createResourceCache({
         admitted = admit(record, acceptedAt);
       };
 
+      const cancel = () => {
+        if (memory.get(url)?.revision === record.revision) forget(url);
+        const lease = retained.get(url);
+        if (lease?.record?.revision === record.revision) lease.record = null;
+        // Submit cleanup immediately so a later lookup observes it in adapter order.
+        if (persistent) {
+          cleanup = run('remove', (backend, activeSignal) =>
+            backend.remove(url, { ifRevision: record.revision, signal: activeSignal }));
+          if (!requestSettled) followUp(cleanup);
+        }
+      };
+      signal?.addEventListener('abort', cancel, { once: true });
+      const detach = () => signal?.removeEventListener('abort', cancel);
+      let finishWrite = detach;
+      if (requestSettled) {
+        // Give the API its full settlement window after the storage write ends.
+        const writeFinished = new Promise(resolve => { finishWrite = resolve; });
+        const deadline = writeFinished.then(() => bounded(() => requestSettled));
+        const finishRequest = () => {
+          detach();
+          return cleanup;
+        };
+        followUp(Promise.race([requestSettled, deadline]).then(finishRequest, finishRequest));
+      }
       if (ifRevision === undefined) publish();
       if (!persistent) {
         if (ifRevision !== undefined && matches(previous, ifRevision)) publish();
+        finishWrite();
         return { status: admitted ? 'memory' : 'skipped' };
       }
-      const operation = run('write', (backend, signal) =>
-        backend.put(record, { ifRevision, signal })).then(result => {
+      const operation = run('write', (backend, activeSignal) =>
+        backend.put(record, { ifRevision, signal: activeSignal }), signal).then(result => {
         const stored = result?.status === 'stored';
         if (ifRevision !== undefined) {
           if (stored) state.confirmedMutation = mutation;
@@ -282,7 +314,7 @@ export function createResourceCache({
           }
         }
         return { status: stored ? 'stored' : admitted ? 'memory' : 'skipped' };
-      });
+      }).finally(finishWrite);
       return ifRevision === undefined ? operation : trackConditionalMutation(state, mutation, operation, followUp);
     });
   }
@@ -516,5 +548,5 @@ export function createResourceCache({
     return closePromise;
   }
 
-  return { peek, get, put, stageLegacy, migrateLegacy, remove, retain, release, settled, close };
+  return { peek, get, put, touchWarm, stageLegacy, migrateLegacy, remove, retain, release, settled, close };
 }
