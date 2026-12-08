@@ -279,6 +279,18 @@ The payload size counts ASCII filler and does not measure browser capacity.
 | Integrated memory | The native quota failure triggers one successful team-write retry. Team and sentinel data survive reload. Same-tab warm search works when the API fails, and a fresh page needs the API again. |
 | Integrated IndexedDB | The same quota recovery succeeds. Warm responses survive reload while API requests fail. Quota, access and open faults, an open watchdog, and a native transaction abort retain usable search and team export. Interrupted migration resumes and mixed-mode tabs preserve team conflicts and backups. |
 
+On commit `10f6d54`, desktop Chromium 156.0.8078.4 stored 46 synthetic legacy
+entries with 5,237,824 ASCII filler bytes per scenario before reaching quota.
+The inactive team write failed with `QuotaExceededError` and the draft
+exported. Integrated memory and IndexedDB each reported one native quota
+failure followed by a successful save, and the saved team exported after
+reload. All three scenarios preserved the sentinels.
+
+The same revision passed all 297 applicable local Playwright cases across
+Chromium desktop (77), Chromium mobile emulation (74), Firefox desktop (73),
+and WebKit desktop (73). The Ubuntu 24.04 GitHub Actions matrix and aggregate
+browser check also passed with Playwright 1.64.1. [CI run](https://github.com/EdwinShibuMathew/DexPermuter/actions/runs/48098553384)
+
 Quota tests use a fresh Chromium profile and synthetic owned legacy cache
 keys with a bounded fill. IndexedDB quota is fault-injected. Real IndexedDB
 disk-quota behavior remains **unverified**.
