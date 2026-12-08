@@ -32,11 +32,11 @@ The app remains buildless and browser-only, with no accounts, application server
 
 ## Browser regression tests
 
-The browser suite runs the real page in headless Chromium at desktop and mobile sizes, using local PokéAPI fixtures. Install the development tools and Chromium once:
+The browser suite runs the real page in headless Chromium at desktop and mobile sizes, and in Firefox and WebKit at desktop size, using local PokéAPI fixtures. Install the development tools and browser engines once:
 
 ```sh
 npm ci
-npx playwright install --with-deps chromium
+npx playwright install --with-deps chromium firefox webkit
 npm run test:browser
 ```
 
