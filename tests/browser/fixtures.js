@@ -1,4 +1,5 @@
 import { test as base, expect } from '@playwright/test';
+import { readFile } from 'node:fs/promises';
 
 export const API_ROOT = 'https://pokeapi.co/api/v2/';
 export const CACHE_PREFIX = 'dexpermuter:v1:';
@@ -39,8 +40,22 @@ export async function submit(page, value) {
   await input.press('Enter');
 }
 
+export async function activateCache(page, backend) {
+  await page.route('**/js/storage/config.js', route => route.fulfill({
+    contentType: 'text/javascript',
+    body: `export const CACHE_INTEGRATION_ENABLED = true; export const API_CACHE_BACKEND = ${JSON.stringify(backend)};`,
+  }));
+}
+
+export async function downloadBackup(page, control = '#export-teams') {
+  const pending = page.waitForEvent('download');
+  await page.locator(control).click();
+  const download = await pending;
+  return JSON.parse(await readFile(await download.path(), 'utf8'));
+}
+
 /** The same lifecycle is used by normal tests and the failure-path self-test. */
-export async function withApiFixture({ page, context, baseURL }, use) {
+export async function withApiFixture({ context, baseURL }, use) {
   const calls = [];
   const unexpected = [];
   const errors = [];
@@ -50,9 +65,11 @@ export async function withApiFixture({ page, context, baseURL }, use) {
   let active = 0;
   let maximum = 0;
   let shouldHold = () => false;
+  let denyApi = false;
+  let closed = false;
   const origin = new URL(baseURL).origin;
-  const onError = error => errors.push(error.message);
-  page.on('pageerror', onError);
+  const onError = error => errors.push(error.error().message);
+  context.on('weberror', onError);
 
   // Request identity distinguishes retries to the same URL. These events include
   // body download, unlike fetch's header-only fulfillment. Never wrap Response.
@@ -73,7 +90,10 @@ export async function withApiFixture({ page, context, baseURL }, use) {
     active -= 1;
   };
   const onFinished = request => finish(request);
-  const onFailed = request => finish(request, /ERR_ABORTED/.test(request.failure()?.errorText || ''));
+  const onFailed = request => {
+    const reason = request.failure()?.errorText || '';
+    finish(request, /ERR_ABORTED|NS_BINDING_ABORTED|\bcancell?ed\b/i.test(reason));
+  };
   context.on('request', onRequest);
   context.on('requestfinished', onFinished);
   context.on('requestfailed', onFailed);
@@ -100,6 +120,10 @@ export async function withApiFixture({ page, context, baseURL }, use) {
       await route.abort();
       return;
     }
+    if (denyApi) {
+      await route.abort('internetdisconnected');
+      return;
+    }
     const next = queued.get(resource)?.shift();
     const response = next || { data, status: 200 };
     if (shouldHold(resource)) held.push({ route, url, ...response });
@@ -109,18 +133,20 @@ export async function withApiFixture({ page, context, baseURL }, use) {
   // failures, screenshots, and any follow-up requests triggered during cleanup.
   await context.route('**/*', handler);
   context.once('close', () => {
+    closed = true;
     for (const request of requests.keys()) finish(request, true);
     held.length = 0;
     context.off('request', onRequest);
     context.off('requestfinished', onFinished);
     context.off('requestfailed', onFailed);
-    page.off('pageerror', onError);
+    context.off('weberror', onError);
   });
 
   const api = {
     calls,
     count: resource => calls.filter(value => value === resource).length,
     hold: predicate => { shouldHold = predicate; },
+    denyApi: () => { denyApi = true; },
     respondOnce(resource, data, status = 200) {
       queued.set(resource, [...(queued.get(resource) || []), { data, status }]);
     },
@@ -132,13 +158,13 @@ export async function withApiFixture({ page, context, baseURL }, use) {
       expect(errors, 'The real page must not throw uncaught errors').toEqual([]);
     },
     async release() {
-      if (page.isClosed()) return;
+      if (closed) return;
       shouldHold = () => false;
       for (const entry of held.splice(0)) {
         const request = entry.route.request();
         if (requests.get(request)?.aborted || request.failure()) continue;
         try { await fulfill(entry.route, entry.data, entry.status); } catch (error) {
-          if (!page.isClosed() && !requests.get(request)?.aborted && !request.failure()) throw error;
+          if (!closed && !requests.get(request)?.aborted && !request.failure()) throw error;
         }
       }
     },
@@ -151,7 +177,7 @@ export async function withApiFixture({ page, context, baseURL }, use) {
 }
 
 export const test = base.extend({
-  api: async ({ page, context, baseURL }, use) => withApiFixture({ page, context, baseURL }, use),
+  api: [async ({ context, baseURL }, use) => withApiFixture({ context, baseURL }, use), { auto: true }],
 });
 
 export { expect };

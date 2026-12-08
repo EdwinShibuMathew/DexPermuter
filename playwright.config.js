@@ -21,6 +21,8 @@ export default defineConfig({
   projects: [
     { name: 'desktop', use: { viewport: { width: 1280, height: 800 } } },
     { name: 'mobile', use: { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true } },
+    { name: 'firefox', use: { browserName: 'firefox', viewport: { width: 1280, height: 800 } } },
+    { name: 'webkit', use: { browserName: 'webkit', viewport: { width: 1280, height: 800 } } },
   ],
   webServer: {
     command: 'node tests/browser/server.js',

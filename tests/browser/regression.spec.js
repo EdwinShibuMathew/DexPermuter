@@ -164,7 +164,8 @@ test('overlapping searches preserve the original evolution requests and their de
   await expect(page.getByRole('article', { name: '#1000 Gholdengo', exact: true }).locator('.original-badge')).toBeVisible();
 });
 
-test('copies a plain-text overlay summary and provides a working clipboard fallback', async ({ page, context, api }) => {
+test('copies a plain-text overlay summary through the Chromium clipboard', async ({ page, context, api, browserName }) => {
+  test.skip(browserName !== 'chromium', 'Native clipboard permissions in this test require Chromium.');
   await context.grantPermissions(['clipboard-read', 'clipboard-write']);
   await page.goto('./');
   await submit(page, '1');
@@ -185,6 +186,37 @@ test('copies a plain-text overlay summary and provides a working clipboard fallb
   await expect(copy).toContainText('Copied!');
   expect(await page.evaluate(() => window.__readClipboard())).toBe(text);
   expect(api.count('pokemon/1/')).toBe(1);
+});
+
+test('copies the overlay summary through the clipboard API and fallback', async ({ page }) => {
+  await page.addInitScript(() => {
+    window.__copies = [];
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: {
+        async writeText(text) {
+          if (window.__copies.length) throw new DOMException('Denied', 'NotAllowedError');
+          window.__copies.push({ method: 'clipboard', text });
+        },
+      },
+    });
+    document.execCommand = command => {
+      if (command !== 'copy' || !(document.activeElement instanceof HTMLTextAreaElement)) return false;
+      window.__copies.push({ method: 'fallback', text: document.activeElement.value });
+      return true;
+    };
+  });
+  await page.goto('./');
+  await submit(page, '1');
+  const copy = page.getByRole('button', { name: 'Copy summary for Bulbasaur', exact: true });
+  await copy.click();
+  await expect(copy).toContainText('Copied!');
+  await copy.click();
+  await expect.poll(() => page.evaluate(() => window.__copies.length)).toBe(2);
+  const [first, second] = await page.evaluate(() => window.__copies);
+  expect(first).toMatchObject({ method: 'clipboard' });
+  expect(first.text).toContain('#0001 Bulbasaur\nTypes: Grass / Poison');
+  expect(second).toEqual({ method: 'fallback', text: first.text });
 });
 
 test('shared evolution requests keep their original timeout after a handoff', async ({ page, api }) => {
