@@ -287,13 +287,21 @@ export function createResourceCache({
       };
       signal?.addEventListener('abort', cancel, { once: true });
       const detach = () => signal?.removeEventListener('abort', cancel);
+      let finishWrite = detach;
       if (requestSettled) {
-        followUp(requestSettled.then(detach, detach).then(() => cleanup));
+        // Give the API its full settlement window after the storage write ends.
+        const writeFinished = new Promise(resolve => { finishWrite = resolve; });
+        const deadline = writeFinished.then(() => bounded(() => requestSettled));
+        const finishRequest = () => {
+          detach();
+          return cleanup;
+        };
+        followUp(Promise.race([requestSettled, deadline]).then(finishRequest, finishRequest));
       }
       if (ifRevision === undefined) publish();
       if (!persistent) {
         if (ifRevision !== undefined && matches(previous, ifRevision)) publish();
-        if (!requestSettled) detach();
+        finishWrite();
         return { status: admitted ? 'memory' : 'skipped' };
       }
       const operation = run('write', (backend, activeSignal) =>
@@ -306,7 +314,7 @@ export function createResourceCache({
           }
         }
         return { status: stored ? 'stored' : admitted ? 'memory' : 'skipped' };
-      }).finally(() => { if (!requestSettled) detach(); });
+      }).finally(finishWrite);
       return ifRevision === undefined ? operation : trackConditionalMutation(state, mutation, operation, followUp);
     });
   }

@@ -351,6 +351,74 @@ test('write deadline allows open, quota cleanup and a single retry', async t => 
   assert.deepEqual(steps, ['open', 'quota abort', 'cleanup', 'retry commit']);
 });
 
+test('a stalled request cannot hold settlement and close open after a write', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const write = Promise.withResolvers();
+  const controller = new AbortController();
+  let closes = 0;
+  const { cache } = fixture({ operationTimeoutMs: 100, adapter: adapter({
+    put: () => write.promise,
+    close: async () => { closes++; },
+  }) });
+  const result = cache.put(record(1), {
+    signal: controller.signal,
+    requestSettled: new Promise(() => {}),
+  });
+  let settled = false;
+  const snapshot = cache.settled().then(() => { settled = true; });
+  t.mock.timers.tick(150);
+  write.resolve({ status: 'stored' });
+  assert.deepEqual(await result, { status: 'stored' });
+  let closed = false;
+  const closing = cache.close().then(() => { closed = true; });
+  t.mock.timers.tick(99);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(settled, false);
+  assert.equal(closes, 0);
+  t.mock.timers.tick(1);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(settled, true);
+  assert.equal(closed, true);
+  await Promise.all([snapshot, closing]);
+  assert.equal(closes, 1);
+});
+
+for (const cancelBeforeDeadline of [true, false]) {
+  test(`request deadline ${cancelBeforeDeadline ? 'preserves queued removal' : 'ends cancellation protection'}`, async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const removal = Promise.withResolvers();
+    const controller = new AbortController();
+    const stored = record(1);
+    const removals = [];
+    const { cache } = fixture({ operationTimeoutMs: 100, adapter: adapter({
+      remove: async (_, { ifRevision }) => {
+        removals.push(ifRevision);
+        return removal.promise;
+      },
+    }) });
+    await cache.put(stored, { signal: controller.signal, requestSettled: new Promise(() => {}) });
+    let finished = false;
+    const snapshot = cache.settled().then(() => { finished = true; });
+    t.mock.timers.tick(99);
+    if (cancelBeforeDeadline) controller.abort();
+    t.mock.timers.tick(1);
+    await new Promise(resolve => setImmediate(resolve));
+    if (cancelBeforeDeadline) {
+      assert.equal(finished, false);
+      assert.deepEqual(removals, [stored.revision]);
+      assert.equal(cache.peek(stored.url), null);
+      removal.resolve(true);
+    } else {
+      assert.equal(finished, true);
+      controller.abort();
+      assert.deepEqual(removals, []);
+      assert.equal(cache.peek(stored.url).revision, stored.revision);
+    }
+    await snapshot;
+    await cache.close();
+  });
+}
+
 for (const operation of ['put', 'remove']) {
   test(`timed-out ${operation} aborts before the adapter can commit`, async t => {
     t.mock.timers.enable({ apis: ['setTimeout'] });
