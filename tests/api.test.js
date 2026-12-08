@@ -725,6 +725,76 @@ test('canceling the final consumer aborts the cache write and removes only its r
   await cache.close();
 });
 
+for (const timing of ['during write', 'after write']) {
+  test(`settled waits for cancellation cleanup ${timing}`, async () => {
+    const { createResourceCache } = await import('../js/storage/resource-cache.js');
+    const started = deferred();
+    const write = deferred();
+    const removalStarted = deferred();
+    const removal = deferred();
+    const putFinished = deferred();
+    const releaseApiWrite = deferred();
+    let stored;
+    const adapter = {
+      get: async () => null,
+      async put(record) {
+        started.resolve();
+        await write.promise;
+        stored = record;
+        return { status: 'stored' };
+      },
+      async remove(_url, { ifRevision }) {
+        removalStarted.resolve();
+        await removal.promise;
+        if (stored?.revision !== ifRevision) return false;
+        stored = null;
+        return true;
+      },
+      settled: async () => {}, close: async () => {},
+    };
+    const cache = createResourceCache({ validateResource: () => true, adapter });
+    if (timing === 'after write') {
+      const put = cache.put;
+      cache.put = async (...args) => {
+        const result = await put(...args);
+        putFinished.resolve();
+        await releaseApiWrite.promise;
+        return result;
+      };
+    }
+    const controller = new AbortController();
+    const client = createApiClient({ cache, fetchImpl: async () => response({ id: 1 }) });
+    const result = assert.rejects(client.fetchResource('generation/1/', { signal: controller.signal }), { name: 'AbortError' });
+    try {
+      await started.promise;
+      if (timing === 'after write') {
+        write.resolve();
+        await putFinished.promise;
+        await settle();
+      }
+      let done = false;
+      const snapshot = cache.settled().then(() => { done = true; });
+      await settle();
+      assert.equal(done, false);
+      controller.abort();
+      await result;
+      await removalStarted.promise;
+      write.resolve();
+      releaseApiWrite.resolve();
+      await settle();
+      assert.equal(done, false);
+      removal.resolve();
+      await snapshot;
+      assert.equal(stored, null);
+    } finally {
+      write.resolve();
+      removal.resolve();
+      releaseApiWrite.resolve();
+      await cache.close();
+    }
+  });
+}
+
 for (const mode of ['memory', 'fallback', 'persistent']) {
   test(`cancellation through API settlement cleans the ${mode} cache revision`, async () => {
     const { createResourceCache } = await import('../js/storage/resource-cache.js');

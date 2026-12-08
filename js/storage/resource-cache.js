@@ -266,6 +266,7 @@ export function createResourceCache({
     return track(url, async (state, followUp) => {
       const mutation = ++nextMutation;
       let admitted = false;
+      let cleanup;
       const publish = () => {
         const acceptedAt = now();
         if (closed || state.latest > mutation || !fresh(record, acceptedAt)) return;
@@ -279,13 +280,16 @@ export function createResourceCache({
         if (lease?.record?.revision === record.revision) lease.record = null;
         // Submit cleanup immediately so a later lookup observes it in adapter order.
         if (persistent) {
-          void track(url, () => run('remove', (backend, activeSignal) =>
-            backend.remove(url, { ifRevision: record.revision, signal: activeSignal })));
+          cleanup = run('remove', (backend, activeSignal) =>
+            backend.remove(url, { ifRevision: record.revision, signal: activeSignal }));
+          if (!requestSettled) followUp(cleanup);
         }
       };
       signal?.addEventListener('abort', cancel, { once: true });
       const detach = () => signal?.removeEventListener('abort', cancel);
-      if (requestSettled) void requestSettled.then(detach, detach);
+      if (requestSettled) {
+        followUp(requestSettled.then(detach, detach).then(() => cleanup));
+      }
       if (ifRevision === undefined) publish();
       if (!persistent) {
         if (ifRevision !== undefined && matches(previous, ifRevision)) publish();
