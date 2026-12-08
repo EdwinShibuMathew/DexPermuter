@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { MAX_BACKUP_BYTES, createTeamRepository, validateTeam } from '../js/teams.js';
 import { TEAM_PREFIX, createTeamStorage } from '../js/storage/team-storage.js';
-import { createApiClient } from '../js/api.js';
+import { createApiClient, createCompatibilityCache } from '../js/api.js';
 
 function setup(options = {}) {
   const values = new Map();
@@ -300,7 +300,7 @@ test('cache quota recovery never prunes saved teams', async () => {
     if (values.has(expired)) throw new Error('Full');
     set(key, value);
   };
-  const client = createApiClient({ storage, now: () => 8 * 86400000, fetchImpl: async () => ({ ok: true, json: async () => ({ id: 2 }) }) });
+  const client = createApiClient({ cache: createCompatibilityCache({ storage, now: () => 8 * 86400000 }), now: () => 8 * 86400000, fetchImpl: async () => ({ ok: true, json: async () => ({ id: 2 }) }) });
   await client.fetchResource('generation/2/');
   assert.equal(values.has(expired), false);
   assert.deepEqual(store.list().teams, [saved]);

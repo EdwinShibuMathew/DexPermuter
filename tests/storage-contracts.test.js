@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createTeamRepository, validateTeam } from '../js/teams.js';
 import { createTeamStorage, TEAM_PREFIX } from '../js/storage/team-storage.js';
-import { createApiClient } from '../js/api.js';
+import { createApiClient, createCompatibilityCache } from '../js/api.js';
 import { estimateRecordBytes, legacyCacheUrl } from '../js/storage/contracts.js';
 import { StorageError, classifyStorageError, storageDiagnostic } from '../js/storage/errors.js';
 import { backups, legacyTeam, orderedTeam, ownership, warmCore } from './fixtures/storage.js';
@@ -95,7 +95,7 @@ test('warm core handoff subscribes to shared evolution before the previous consu
   const body = new Promise(resolve => { complete = resolve; });
   let calls = 0;
   let networkSignal;
-  const client = createApiClient({ storage, now: () => 1001, fetchImpl: async (_, { signal }) => {
+  const client = createApiClient({ cache: createCompatibilityCache({ storage, now: () => 1001 }), now: () => 1001, fetchImpl: async (_, { signal }) => {
     calls += 1;
     networkSignal = signal;
     started();

@@ -275,7 +275,9 @@ team member claims it.
    overlap. #16 owns migration and recovery, while #17 owns composition and API
    wiring. Merge #16 first with startup migration and recovery inactive, then
    merge #17 with the new integration inactive by default.
-4. #17 introduces the minimum static activation gate; do not defer that gate to
+4. The integration uses a static default-off activation gate and separate backend
+   selection in `js/storage/config.js`. Tests explicitly enable each backend.
+   Do not defer the gate to
    #19 because every main merge deploys. While inactive, the existing production
    path remains in use. Require explicit test configuration to exercise the new
    path. Once activated, the new path must never write bulk responses to
